@@ -846,14 +846,78 @@ class BB_OT_set_low(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def append_high_meshes(operator, context, collection=False):
+    settings = context.scene.blendbake
+    layer = context.view_layer
+    low = settings.low_target
+    if not low and not collection and not settings.high_sources:
+        low, _ = targets(context)
+    if not low or layer.objects.get(low.name) != low:
+        operator.report({'WARNING'}, "Select your low mesh and press Set Low before adding highs")
+        return {'CANCELLED'}
+
+    if collection:
+        if not settings.source_collection:
+            operator.report({'WARNING'}, "Choose a collection first")
+            return {'CANCELLED'}
+        objects = (obj for obj in settings.source_collection.all_objects
+                   if layer.objects.get(obj.name) == obj)
+    else:
+        # Outliner and sidebar contexts can expose different selected_objects.
+        objects = (obj for obj in layer.objects if obj.select_get(view_layer=layer))
+    existing = {item.mesh for item in settings.high_sources}
+    candidates = [obj for obj in objects if obj.type == 'MESH' and obj != low]
+    new = [obj for obj in candidates if obj not in existing]
+    if not new:
+        if candidates:
+            message = "These meshes are already in the High List"
+        elif collection:
+            message = "No high meshes in this collection and view layer"
+        else:
+            message = "Select high meshes in Object Mode. Pin your low with Set Low first"
+        operator.report({'WARNING'}, message)
+        redraw_views()
+        return {'CANCELLED'}
+
+    settings.low_target = low
+    settings.use_source_list = True
+    empty = [i for i in reversed(range(len(settings.high_sources))) if not settings.high_sources[i].mesh]
+    for obj in new:
+        slot = settings.high_sources[empty.pop()] if empty else settings.high_sources.add()
+        slot.mesh = obj
+    settings.show_sources = len(settings.high_sources) <= 10
+    total = len(existing - {None}) + len(new)
+    operator.report({'INFO'}, f"{low.name}: added {len(new)} to High List ({total} total)")
+    redraw_views()
+    return {'FINISHED'}
+
+
+class BB_OT_add_selected_high(bpy.types.Operator):
+    bl_idname = "blendbake.add_selected_high"
+    bl_label = "Add Selected High"
+    bl_description = "Append selected meshes to the high list, skipping the low and duplicates"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        return append_high_meshes(self, context)
+
+
 class BB_OT_source_slot(bpy.types.Operator):
     bl_idname = "blendbake.source_slot"
     bl_label = "Edit High-poly Sources"
     bl_options = {'UNDO', 'INTERNAL'}
-    index: IntProperty(default=-1)
-    manual: BoolProperty(default=False)
-    collection: BoolProperty(default=False)
-    clear: BoolProperty(default=False)
+    index: IntProperty(default=-1, options={'SKIP_SAVE'})
+    manual: BoolProperty(default=False, options={'SKIP_SAVE'})
+    collection: BoolProperty(default=False, options={'SKIP_SAVE'})
+    clear: BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
 
     def execute(self, context):
         settings = context.scene.blendbake
@@ -861,35 +925,23 @@ class BB_OT_source_slot(bpy.types.Operator):
             settings.high_sources.clear()
             settings.use_source_list = True
         elif self.manual:
+            # Capture the low before inserting the first empty list item.
+            if not settings.low_target:
+                low, _ = targets(context)
+                if not low:
+                    self.report({'WARNING'}, "Select a low mesh and press Set Low first")
+                    return {'CANCELLED'}
+                settings.low_target = low
+            settings.use_source_list = True
             settings.show_sources = True
             settings.high_sources.add()
         elif 0 <= self.index < len(settings.high_sources):
             settings.high_sources.remove(self.index)
             settings.use_source_list = True
         elif self.index == -1:
-            low, _ = targets(context)
-            if not low or (not settings.low_target and (self.collection or len(context.selected_objects) == 1)):
-                self.report({'WARNING'}, "Select the low-poly mesh and click Set Low first")
-                return {'CANCELLED'}
-            existing = {item.mesh for item in settings.high_sources}
-            objects = context.selected_objects
-            if self.collection:
-                if not settings.source_collection:
-                    self.report({'WARNING'}, "Choose a collection first")
-                    return {'CANCELLED'}
-                objects = settings.source_collection.all_objects
-            new = [obj for obj in objects if obj.type == 'MESH' and obj != low and obj not in existing
-                   and context.view_layer.objects.get(obj.name) == obj]
-            if not new:
-                self.report({'WARNING'}, "No new high-poly meshes in this view layer")
-                return {'CANCELLED'}
-            settings.low_target = low
-            empty = [i for i, item in enumerate(settings.high_sources) if not item.mesh]
-            for obj in new:
-                slot = settings.high_sources[empty.pop()] if empty else settings.high_sources.add()
-                slot.mesh = obj
-            settings.show_sources = len(settings.high_sources) <= 10
-            self.report({'INFO'}, f"Added {len(new)} high-poly meshes")
+            return append_high_meshes(self, context, self.collection)
+        else:
+            return {'CANCELLED'}
         redraw_views()
         return {'FINISHED'}
 
@@ -1181,7 +1233,7 @@ class BB_PT_panel(bpy.types.Panel):
                     row.prop(item, "mesh")
                     row.operator("blendbake.source_slot", text="", icon='X').index = index
         row = layout.row(align=True)
-        row.operator("blendbake.source_slot", text="Add Selected High", icon='ADD')
+        row.operator("blendbake.add_selected_high", icon='ADD')
         row.operator("blendbake.source_slot", text="Slot", icon='ADD').manual = True
         layout.prop(settings, "source_collection")
         layout.operator("blendbake.source_slot", text="Add Collection", icon='OUTLINER_COLLECTION').collection = True
@@ -1287,7 +1339,7 @@ class BB_Preferences(bpy.types.AddonPreferences):
         self.layout.operator("preferences.blendbake_uninstall", text="Uninstall")
 
 
-classes = (BB_HighSource, BB_Group, BB_Settings, BB_OT_set_low, BB_OT_source_slot, BB_OT_visibility,
+classes = (BB_HighSource, BB_Group, BB_Settings, BB_OT_set_low, BB_OT_add_selected_high, BB_OT_source_slot, BB_OT_visibility,
            BB_OT_auto_fit_cage, BB_OT_normal_preview, BB_OT_group, BB_OT_bake, BB_OT_uninstall, BB_Preferences)
 
 

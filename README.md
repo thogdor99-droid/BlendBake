@@ -4,7 +4,7 @@ BlendBake bakes a tangent-space normal map from one or more high-poly meshes ont
 
 ## Install
 
-Download `BlendBake-1.9.1.zip` from [Releases](../../releases/latest). In Blender, open Preferences > Get Extensions, then choose Install from Disk from the top-right menu and select the ZIP.
+Download `BlendBake-1.9.2.zip` from [Releases](../../releases/latest). In Blender, open Preferences > Get Extensions, then choose Install from Disk from the top-right menu and select the ZIP.
 
 Open the 3D Viewport sidebar with N and choose BlendBake in Object Mode.
 
@@ -12,7 +12,7 @@ Open the 3D Viewport sidebar with N and choose BlendBake in Object Mode.
 
 Select the low mesh and click Set Low. Select multiple high meshes and click Add Selected High. Repeat to append more. Alternatively, choose a collection and click Add Collection. This adds mesh objects in nested collections in the current view layer, skipping the low and duplicates. The list is a snapshot. Add the collection again to include newly created meshes.
 
-Use Slot for individual picks. Clear Highs resets the working list without deleting objects or saved groups. Lists longer than ten entries collapse automatically.
+Use Slot for individual picks. If you select the low before creating the first slot, BlendBake pins it automatically. Add Selected High fills empty slots before adding new ones. Clear Highs resets the working list without deleting objects or saved groups. Lists longer than ten entries collapse automatically.
 
 ## Bake groups
 
