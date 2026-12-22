@@ -1,6 +1,7 @@
 from pathlib import Path
 from contextlib import contextmanager
 import os
+import re
 import tempfile
 
 import bpy
@@ -31,8 +32,18 @@ class BB_HighSource(bpy.types.PropertyGroup):
                           poll=lambda self, obj: obj.type == 'MESH')
 
 
-class BB_Settings(bpy.types.PropertyGroup):
+class BB_Group(bpy.types.PropertyGroup):
+    low_target: PointerProperty(type=bpy.types.Object)
     high_sources: CollectionProperty(type=BB_HighSource)
+    extrusion: FloatProperty(min=0)
+
+
+class BB_Settings(bpy.types.PropertyGroup):
+    groups: CollectionProperty(type=BB_Group)
+    source_collection: PointerProperty(name="Collection", type=bpy.types.Collection)
+    high_sources: CollectionProperty(type=BB_HighSource)
+    show_sources: BoolProperty(default=True)
+    use_source_list: BoolProperty(default=False)
     cage_style: EnumProperty(name="Cage Style", items=[
         ('WIRE', "Wire", "Draw the cage edges"),
         ('SURFACE', "Surface", "Tint the visible cage surface to reveal protruding geometry")],
@@ -78,7 +89,7 @@ def targets(context):
     selected = [obj for obj in layer.objects if obj.type == 'MESH' and obj.select_get(view_layer=layer)]
     settings = getattr(context.scene, 'blendbake', None)
     pinned = settings.low_target if settings else None
-    if settings and settings.high_sources:
+    if settings and (settings.high_sources or (pinned and settings.use_source_list)):
         if not pinned or layer.objects.get(pinned.name) != pinned:
             return None, []
         return pinned, list(dict.fromkeys(item.mesh for item in settings.high_sources
@@ -521,7 +532,7 @@ def attach_normal(mat, image, uv, flips):
     texture.image = image
 
 
-def baked_texture(obj):
+def baked_normal(obj):
     for slot in obj.material_slots:
         tree = slot.material.node_tree if slot.material else None
         if tree:
@@ -530,8 +541,16 @@ def baked_texture(obj):
             if texture:
                 uv = next((node.uv_map for node in tree.nodes if node.get(TAG) == "uv"
                            and node.type == 'UVMAP'), "")
-                return texture.image, uv
-    return None, ""
+                # Use the baked convention even if the next bake settings have changed.
+                decode = next((n for n in tree.nodes if n.get(TAG) == "decode"
+                               and n.type == 'VECT_MATH' and n.operation == 'MULTIPLY_ADD'), None)
+                flips = tuple(v < 0 for v in decode.inputs[1].default_value) if decode else (False,) * 3
+                return texture.image, uv, flips
+    return None, "", (False,) * 3
+
+
+def baked_texture(obj):
+    return baked_normal(obj)[:2]
 
 
 def normal_preview(obj):
@@ -543,13 +562,21 @@ def preview_shader(modifier):
     return modifier.node_group.nodes["Set Material"].inputs["Material"].default_value
 
 
-def update_normal_preview(modifier, image, uv):
-    nodes = preview_shader(modifier).node_tree.nodes
-    nodes["Image Texture"].image = image
-    nodes["UV Map"].uv_map = uv
+def preview_mode(modifier):
+    return modifier.node_group.get("preview_mode", "RGB") if modifier else None
 
 
-def add_normal_preview(obj, image, uv):
+def update_normal_preview(modifier, image, uv, flips):
+    material = preview_shader(modifier)
+    if preview_mode(modifier) == 'SHADED':
+        attach_normal(material, image, uv, flips)
+    else:
+        nodes = material.node_tree.nodes
+        nodes["Image Texture"].image = image
+        nodes["UV Map"].uv_map = uv
+
+
+def add_normal_preview(obj, image, uv, flips, mode):
     name = "BlendBake Normal Preview"
     material = bpy.data.materials.new(name)
     group = bpy.data.node_groups.new(name, 'GeometryNodeTree')
@@ -559,17 +586,22 @@ def add_normal_preview(obj, image, uv):
         material.use_nodes = True
         tree = material.node_tree
         tree.nodes.clear()
-        coords = tree.nodes.new('ShaderNodeUVMap')
-        texture = tree.nodes.new('ShaderNodeTexImage')
-        emission = tree.nodes.new('ShaderNodeEmission')
+        group["preview_mode"] = mode
         output = tree.nodes.new('ShaderNodeOutputMaterial')
-        coords.location = (-600, 0)
-        texture.location = (-400, 0)
-        emission.location = (-80, 0)
-        output.location = (140, 0)
-        tree.links.new(coords.outputs["UV"], texture.inputs["Vector"])
-        tree.links.new(texture.outputs["Color"], emission.inputs["Color"])
-        tree.links.new(emission.outputs[0], output.inputs["Surface"])
+        output.location = (300, 0)
+        if mode == 'SHADED':
+            shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
+            shader.inputs["Base Color"].default_value = (0.42, 0.42, 0.42, 1.0)
+            shader.inputs["Roughness"].default_value = 0.36
+        else:
+            coords = tree.nodes.new('ShaderNodeUVMap')
+            texture = tree.nodes.new('ShaderNodeTexImage')
+            shader = tree.nodes.new('ShaderNodeEmission')
+            coords.location = (-600, 0)
+            texture.location = (-400, 0)
+            tree.links.new(coords.outputs["UV"], texture.inputs["Vector"])
+            tree.links.new(texture.outputs["Color"], shader.inputs["Color"])
+        tree.links.new(shader.outputs[0], output.inputs["Surface"])
 
         group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
         group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
@@ -586,7 +618,7 @@ def add_normal_preview(obj, image, uv):
         modifier.show_render = False
         modifier.show_in_editmode = False
         modifier.node_group = group
-        update_normal_preview(modifier, image, uv)
+        update_normal_preview(modifier, image, uv, flips)
     except Exception:
         if modifier:
             obj.modifiers.remove(modifier)
@@ -666,8 +698,7 @@ def bake_device(context, mode):
             preferences.compute_device_type = backend
 
 
-def bake(context, low, sources, settings):
-    previous_active = context.view_layer.objects.active
+def validate_meshes(low, sources):
     uv = low.data.uv_layers.active
     if not uv:
         raise ValueError("Unwrap the low-poly mesh and select its UV map first")
@@ -678,6 +709,16 @@ def bake(context, low, sources, settings):
             raise ValueError(f"{obj.name} has no faces")
         if obj.hide_render:
             raise ValueError(f"Enable render visibility on {obj.name}")
+    for slot in low.material_slots:
+        mat = slot.material
+        if mat and mat.node_tree and not any(n.type.startswith("BSDF_") and n.inputs.get("Normal")
+                                            for n in mat.node_tree.nodes):
+            raise ValueError(f"{mat.name}: a top-level BSDF with a Normal input is required")
+
+
+def bake(context, low, sources, settings, extrusion):
+    previous_active = context.view_layer.objects.active
+    uv = low.data.uv_layers.active
     scene = context.scene
     old_engine = scene.render.engine
     saved_bake = {}
@@ -729,7 +770,7 @@ def bake(context, low, sources, settings):
         context.view_layer.objects.active = low
         scene.render.engine = "CYCLES"
         props = scene.render.bake
-        overrides = dict(use_selected_to_active=True, use_cage=False, cage_extrusion=settings.extrusion,
+        overrides = dict(use_selected_to_active=True, use_cage=False, cage_extrusion=extrusion,
                          max_ray_distance=0.0, normal_space="TANGENT", target="IMAGE_TEXTURES",
                          use_clear=True, margin=16 if size == 2048 else 32)
         for channel, axis, flip in zip("rgb", "XYZ", flips):
@@ -776,11 +817,33 @@ def bake(context, low, sources, settings):
         if preview_visible:
             preview.show_viewport = True
     if preview:
-        update_normal_preview(preview, image, uv.name)
+        update_normal_preview(preview, image, uv.name, flips)
     for previous in old_images:
         if not previous.users:
             bpy.data.images.remove(previous)
     return image, destination
+
+
+class BB_OT_set_low(bpy.types.Operator):
+    bl_idname = "blendbake.set_low"
+    bl_label = "Set Low"
+    bl_description = "Use the active mesh as the low-poly target"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return context.mode == 'OBJECT' and obj is not None and obj.type == 'MESH' and obj.select_get()
+
+    def execute(self, context):
+        settings = context.scene.blendbake
+        settings.low_target = context.active_object
+        settings.use_source_list = True
+        for index in reversed(range(len(settings.high_sources))):
+            if settings.high_sources[index].mesh == settings.low_target:
+                settings.high_sources.remove(index)
+        redraw_views()
+        return {'FINISHED'}
 
 
 class BB_OT_source_slot(bpy.types.Operator):
@@ -788,20 +851,46 @@ class BB_OT_source_slot(bpy.types.Operator):
     bl_label = "Edit High-poly Sources"
     bl_options = {'UNDO', 'INTERNAL'}
     index: IntProperty(default=-1)
+    manual: BoolProperty(default=False)
+    collection: BoolProperty(default=False)
+    clear: BoolProperty(default=False)
 
     def execute(self, context):
         settings = context.scene.blendbake
-        if self.index == -1:
-            low, sources = targets(context)
-            if low and not settings.low_target:
-                settings.low_target = low
-            if sources and not settings.high_sources:
-                for obj in sources:
-                    settings.high_sources.add().mesh = obj
-            else:
-                settings.high_sources.add()
+        if self.clear:
+            settings.high_sources.clear()
+            settings.use_source_list = True
+        elif self.manual:
+            settings.show_sources = True
+            settings.high_sources.add()
         elif 0 <= self.index < len(settings.high_sources):
             settings.high_sources.remove(self.index)
+            settings.use_source_list = True
+        elif self.index == -1:
+            low, _ = targets(context)
+            if not low or (not settings.low_target and (self.collection or len(context.selected_objects) == 1)):
+                self.report({'WARNING'}, "Select the low-poly mesh and click Set Low first")
+                return {'CANCELLED'}
+            existing = {item.mesh for item in settings.high_sources}
+            objects = context.selected_objects
+            if self.collection:
+                if not settings.source_collection:
+                    self.report({'WARNING'}, "Choose a collection first")
+                    return {'CANCELLED'}
+                objects = settings.source_collection.all_objects
+            new = [obj for obj in objects if obj.type == 'MESH' and obj != low and obj not in existing
+                   and context.view_layer.objects.get(obj.name) == obj]
+            if not new:
+                self.report({'WARNING'}, "No new high-poly meshes in this view layer")
+                return {'CANCELLED'}
+            settings.low_target = low
+            empty = [i for i, item in enumerate(settings.high_sources) if not item.mesh]
+            for obj in new:
+                slot = settings.high_sources[empty.pop()] if empty else settings.high_sources.add()
+                slot.mesh = obj
+            settings.show_sources = len(settings.high_sources) <= 10
+            self.report({'INFO'}, f"Added {len(new)} high-poly meshes")
+        redraw_views()
         return {'FINISHED'}
 
 
@@ -878,9 +967,13 @@ class BB_OT_auto_fit_cage(bpy.types.Operator):
 
 class BB_OT_normal_preview(bpy.types.Operator):
     bl_idname = "blendbake.normal_preview"
-    bl_label = "Preview Normal Texture"
-    bl_description = "Toggle a viewport shader that displays the baked tangent normal map as RGB on the low-poly mesh"
+    bl_label = "Preview Baked Normal"
+    bl_description = "Toggle a temporary viewport shader on the low mesh. Click the active mode again to restore its materials"
     bl_options = {"UNDO"}
+    mode: EnumProperty(items=[
+        ('SHADED', "Shaded", "Inspect the baked tangent normals on a neutral lit material"),
+        ('RGB', "RGB", "Display the raw normal texture without lighting")],
+        default='RGB', options={'SKIP_SAVE'})
 
     def execute(self, context):
         low, _ = targets(context)
@@ -888,14 +981,16 @@ class BB_OT_normal_preview(bpy.types.Operator):
             self.report({'WARNING'}, "Select an editable low-poly mesh")
             return {'CANCELLED'}
         modifier = normal_preview(low)
-        if modifier:
+        if preview_mode(modifier) == self.mode:
             remove_normal_preview(low, modifier)
         else:
-            image, uv = baked_texture(low)
+            image, uv, flips = baked_normal(low)
             if not image:
                 self.report({'WARNING'}, "Bake a normal map for this low-poly mesh first")
                 return {'CANCELLED'}
-            add_normal_preview(low, image, uv)
+            add_normal_preview(low, image, uv, flips, self.mode)
+            if modifier:
+                remove_normal_preview(low, modifier)
             if context.area and context.area.type == 'VIEW_3D':
                 shading = context.space_data.shading
                 if shading.type in {'SOLID', 'WIREFRAME'}:
@@ -904,28 +999,161 @@ class BB_OT_normal_preview(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def copy_pair(target, low, sources, extrusion):
+    target.low_target = low
+    target.extrusion = extrusion
+    target.high_sources.clear()
+    for obj in sources:
+        target.high_sources.add().mesh = obj
+
+
+def save_group(settings, low, sources, match=False):
+    group = next((g for g in settings.groups if g.low_target == low), None)
+    distance = group.extrusion if match and group else settings.extrusion
+    if group is None:
+        group = settings.groups.add()
+    copy_pair(group, low, sources, distance)
+    return group
+
+
+def checked_pair(context, pair):
+    low = pair.low_target
+    sources = [slot.mesh for slot in pair.high_sources]
+    if not low or not sources or any(not obj for obj in sources):
+        raise ValueError("Missing low or high mesh. Repair the list or remove the group")
+    for obj in (low, *sources):
+        if obj.type != 'MESH' or context.view_layer.objects.get(obj.name) != obj:
+            raise ValueError(f"{obj.name} is not a mesh in this view layer")
+    if low in sources or len(set(sources)) != len(sources):
+        raise ValueError(f"{low.name}: remove duplicate meshes from High")
+    return low, sources, pair.extrusion
+
+
+def match_selected(context):
+    buckets = {}
+    for obj in sorted(context.selected_objects, key=lambda obj: obj.name):
+        if obj.type != 'MESH':
+            continue
+        match = re.fullmatch(r"(.+)_(low|high)(?:[._-]\d+)?", obj.name, re.I)
+        if match:
+            key, role = match.groups()
+            buckets.setdefault(key.casefold(), {'low': [], 'high': []})[role.lower()].append(obj)
+    valid = [(b['low'][0], b['high']) for b in buckets.values()
+             if len(b['low']) == 1 and b['high']]
+    return valid, len(buckets) - len(valid)
+
+
+class BB_OT_group(bpy.types.Operator):
+    bl_idname = "blendbake.group"
+    bl_label = "Bake Groups"
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=[
+        ('MATCH', "Match Selected by Name", "Select part_low, part_high, part_high_01 etc. Updates matching groups and loads the first"),
+        ('SAVE', "Save / Update Group", "Store the current low, highs and cage extrusion for batch baking"),
+        ('LOAD', "Load Group", "Replace the current list and cage extrusion with this saved group"),
+        ('REMOVE', "Remove Group", "Remove this group without deleting objects")])
+    index: IntProperty(default=-1)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        settings = context.scene.blendbake
+        try:
+            if self.action == 'SAVE':
+                low, sources = targets(context)
+                if settings.high_sources:
+                    low, sources, _ = checked_pair(context, settings)
+                if not low or not sources:
+                    raise ValueError("Choose a low and at least one high mesh")
+                save_group(settings, low, sources)
+                self.report({'INFO'}, f"Saved {low.name} with {len(sources)} highs")
+                return {'FINISHED'}
+            if self.action == 'MATCH':
+                pairs, skipped = match_selected(context)
+                if not pairs:
+                    raise ValueError("Select one part_low and one or more part_high meshes per name")
+                groups = [save_group(settings, low, highs, True) for low, highs in pairs]
+                group = groups[0]
+                self.report({'WARNING'} if skipped else {'INFO'},
+                            f"Matched {len(groups)} groups, skipped {skipped} incomplete or ambiguous names")
+            elif not 0 <= self.index < len(settings.groups):
+                raise ValueError("Group no longer exists")
+            elif self.action == 'REMOVE':
+                settings.groups.remove(self.index)
+                return {'FINISHED'}
+            else:
+                group = settings.groups[self.index]
+            copy_pair(settings, *checked_pair(context, group))
+            settings.show_sources = len(settings.high_sources) <= 10
+            settings.use_source_list = True
+            redraw_views()
+            return {'FINISHED'}
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+
+
+def bake_jobs(context, settings, batch):
+    if batch:
+        jobs = [checked_pair(context, group) for group in settings.groups]
+    elif settings.high_sources:
+        jobs = [checked_pair(context, settings)]
+    else:
+        low, sources = targets(context)
+        jobs = [(low, sources, settings.extrusion)] if low and sources else []
+    if not jobs:
+        raise ValueError("Choose a low and high or save a bake group first")
+    filenames = set()
+    for low, sources, _ in jobs:
+        try:
+            validate_meshes(low, sources)
+        except ValueError as error:
+            raise ValueError(f"{low.name}: {error}") from error
+        for obj in (low, *sources):
+            if obj.hide_viewport or (not obj.hide_get() and not obj.visible_get()):
+                raise ValueError(f"Enable viewport visibility for {obj.name} and its collection")
+        filename = bpy.path.clean_name(low.name).casefold()
+        if settings.output_dir and filename in filenames:
+            raise ValueError(f"Duplicate PNG name for {low.name}. Rename one low mesh")
+        filenames.add(filename)
+    return jobs
+
+
 class BB_OT_bake(bpy.types.Operator):
     bl_idname = "blendbake.bake"
     bl_label = "Bake Normal Map"
     bl_options = {"UNDO"}
+    batch: BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
 
     def execute(self, context):
-        low, sources = targets(context)
-        if not low or not sources:
-            self.report({"ERROR"}, "Set Low-poly and select at least one high-poly mesh in Object Mode")
-            return {"CANCELLED"}
-        hidden = [obj for obj in (low, *sources) if obj.hide_get()]
+        settings = context.scene.blendbake
+        completed = 0
         try:
-            for obj in hidden:
-                obj.hide_set(False)
-            image, destination = bake(context, low, sources, context.scene.blendbake)
+            jobs = bake_jobs(context, settings, self.batch)
+            for low, sources, extrusion in jobs:
+                hidden = [obj for obj in (low, *sources) if obj.hide_get()]
+                try:
+                    for obj in hidden:
+                        obj.hide_set(False)
+                    image, destination = bake(context, low, sources, settings, extrusion)
+                    completed += 1
+                finally:
+                    for obj in hidden:
+                        obj.hide_set(True)
         except Exception as error:
+            if completed:
+                self.report({'WARNING'}, f"Stopped at {low.name} after {completed} groups: {error}")
+                return {'FINISHED'}
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        finally:
-            for obj in hidden:
-                obj.hide_set(True)
-        self.report({"INFO"}, f"Saved {destination}" if destination else f"Baked {image.name} onto {low.name}")
+        message = f"Saved {destination}" if destination else f"Baked {image.name} onto {low.name}"
+        self.report({"INFO"}, f"Baked {completed} groups" if self.batch else message)
         return {"FINISHED"}
 
 
@@ -940,12 +1168,23 @@ class BB_PT_panel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.blendbake
         layout.prop(settings, "low_target")
+        layout.operator("blendbake.set_low", icon='EYEDROPPER')
         low, sources = targets(context)
-        for index, item in enumerate(settings.high_sources):
+        if settings.high_sources:
             row = layout.row(align=True)
-            row.prop(item, "mesh")
-            row.operator("blendbake.source_slot", text="", icon='X').index = index
-        layout.operator("blendbake.source_slot", text="Add High-poly", icon='ADD')
+            row.prop(settings, "show_sources", text=f"High List ({len(settings.high_sources)})",
+                     icon='TRIA_DOWN' if settings.show_sources else 'TRIA_RIGHT', emboss=False)
+            row.operator("blendbake.source_slot", text="Clear Highs").clear = True
+            if settings.show_sources:
+                for index, item in enumerate(settings.high_sources):
+                    row = layout.row(align=True)
+                    row.prop(item, "mesh")
+                    row.operator("blendbake.source_slot", text="", icon='X').index = index
+        row = layout.row(align=True)
+        row.operator("blendbake.source_slot", text="Add Selected High", icon='ADD')
+        row.operator("blendbake.source_slot", text="Slot", icon='ADD').manual = True
+        layout.prop(settings, "source_collection")
+        layout.operator("blendbake.source_slot", text="Add Collection", icon='OUTLINER_COLLECTION').collection = True
         row = layout.row(align=True)
         for role, objects in (('LOW', [low] if low else []), ('HIGH', sources)):
             cell = row.row(align=True)
@@ -959,6 +1198,8 @@ class BB_PT_panel(bpy.types.Panel):
         else:
             if context.mode != "OBJECT":
                 layout.label(text="Switch to Object Mode")
+            elif settings.low_target and settings.use_source_list:
+                layout.label(text="Select meshes, then Add Selected High")
             elif settings.high_sources:
                 layout.label(text="Set Low-poly and High-poly meshes")
             elif settings.low_target:
@@ -967,6 +1208,17 @@ class BB_PT_panel(bpy.types.Panel):
                 layout.label(text="Select low, then Shift-select high")
                 layout.label(text="Or set Low-poly above")
         settings = context.scene.blendbake
+        box = layout.box()
+        box.label(text="Bake Groups")
+        box.operator("blendbake.group", text="Match Selected by Name").action = 'MATCH'
+        box.operator("blendbake.group", text="Save / Update Group").action = 'SAVE'
+        for index, group in enumerate(settings.groups):
+            row = box.row(align=True)
+            name = group.low_target.name if group.low_target else "Missing low"
+            load = row.operator("blendbake.group", text=f"{name} ({len(group.high_sources)})", icon='IMPORT')
+            load.action, load.index = 'LOAD', index
+            remove = row.operator("blendbake.group", text="", icon='X')
+            remove.action, remove.index = 'REMOVE', index
         layout.prop(settings, "size", expand=True)
         layout.prop(settings, "bake_device")
         row = layout.row(align=True)
@@ -992,10 +1244,15 @@ class BB_PT_panel(bpy.types.Panel):
         row = layout.row()
         row.enabled = bool(low and sources)
         row.operator("blendbake.bake")
-        preview_row = layout.row()
+        if settings.groups:
+            layout.operator("blendbake.bake", text=f"Bake All Groups ({len(settings.groups)})").batch = True
+        layout.label(text="Normal Preview")
+        preview_row = layout.row(align=True)
         preview_row.enabled = bool(low and low.is_editable)
-        preview_row.operator("blendbake.normal_preview", icon='TEXTURE',
-                             depress=bool(low and normal_preview(low)))
+        current = preview_mode(normal_preview(low)) if low else None
+        for mode, label, icon in (('SHADED', 'Shaded', 'MATERIAL'), ('RGB', 'RGB Map', 'TEXTURE')):
+            preview_row.operator("blendbake.normal_preview", text=label, icon=icon,
+                                 depress=current == mode).mode = mode
 
 
 def refresh(prefs, context):
@@ -1030,8 +1287,8 @@ class BB_Preferences(bpy.types.AddonPreferences):
         self.layout.operator("preferences.blendbake_uninstall", text="Uninstall")
 
 
-classes = (BB_HighSource, BB_Settings, BB_OT_source_slot, BB_OT_visibility,
-           BB_OT_auto_fit_cage, BB_OT_normal_preview, BB_OT_bake, BB_OT_uninstall, BB_Preferences)
+classes = (BB_HighSource, BB_Group, BB_Settings, BB_OT_set_low, BB_OT_source_slot, BB_OT_visibility,
+           BB_OT_auto_fit_cage, BB_OT_normal_preview, BB_OT_group, BB_OT_bake, BB_OT_uninstall, BB_Preferences)
 
 
 def register():

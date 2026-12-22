@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blendbake"
-version = "1.7.1"
+version = "1.9.1"
 name = "BlendBake"
 tagline = "Bake high-poly tangent normals and apply them to a low-poly mesh"
 maintainer = "Baoz"
