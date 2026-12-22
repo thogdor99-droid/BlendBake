@@ -11,7 +11,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from gpu_extras.batch import batch_for_shader
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatVectorProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
 NAME = "BlendBake"
 TAG = "blendbake_role"
@@ -27,8 +27,126 @@ def redraw_views(self=None, context=None):
                 area.tag_redraw()
 
 
+def sync_group(settings):
+    if not settings.bound_low or settings.bound_low != settings.low_target:
+        return
+    group = next((g for g in settings.groups if g.low_target == settings.bound_low), None)
+    if group:
+        copy_pair(group, settings.low_target, [slot.mesh for slot in settings.high_sources], settings.extrusion)
+
+
+def sync_slot(self, context):
+    if self.path_from_id().startswith("blendbake.high_sources["):
+        sync_group(self.id_data.blendbake)
+
+
+def change_low(self, context):
+    if self.bound_low != self.low_target:
+        self.bound_low = None
+
+
+def sync_distance(self, context):
+    if self.bound_low and self.bound_low == self.low_target:
+        for group in self.groups:
+            if group.low_target == self.bound_low:
+                group.extrusion = self.extrusion
+    redraw_views()
+
+
+class BB_State(bpy.types.PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+    hidden: BoolProperty()
+    selected: BoolProperty()
+
+
+def restore_solo(scene):
+    s = scene.blendbake
+    layer = scene.view_layers.get(s.solo_layer)
+    if layer and s.solo:
+        for item in s.solo:
+            obj = item.obj
+            if obj and layer.objects.get(obj.name) == obj:
+                obj.hide_set(item.hidden, view_layer=layer)
+                obj.select_set(item.selected, view_layer=layer)
+        if not s.previous or layer.objects.get(s.previous.name) == s.previous:
+            layer.objects.active = s.previous
+    s.solo.clear()
+    s.previous = None
+    s.solo_layer = ""
+
+
+class BB_OT_manage(bpy.types.Operator):
+    bl_idname = "blendbake.manage"
+    bl_label = "Manage Bake Meshes"
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=[('SOLO', "Solo Group", "Isolate this pair or restore visibility"),
+        ('ALL', "Select All", "Select low and highs"), ('SELECT', "Select", "Select this mesh"),
+        ('EYE', "Visibility", "Toggle this mesh"), ('NEW', "New Group", "Start a new working list")])
+    index: IntProperty(default=-1, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        s = context.scene.blendbake
+        layer = context.view_layer
+        if self.action == 'NEW':
+            if s.solo:
+                restore_solo(context.scene)
+            s.bound_low = None
+            s.low_target = None
+            s.high_sources.clear()
+            s.use_source_list = False
+            return {'FINISHED'}
+        if self.action == 'SOLO' and s.solo:
+            restore_solo(context.scene)
+            return {'FINISHED'}
+        low, highs = targets(context)
+        if not low:
+            return {'CANCELLED'}
+        objects = {low, *highs}
+        if self.action == 'SOLO':
+            if not s.low_target:
+                s.low_target = low
+            if not s.high_sources:
+                for obj in highs:
+                    s.high_sources.add().mesh = obj
+            s.solo_layer = layer.name
+            s.previous = layer.objects.active
+            for obj in list(layer.objects):
+                item = s.solo.add()
+                item.obj, item.hidden, item.selected = obj, obj.hide_get(), obj.select_get()
+                if obj.type == 'MESH':
+                    obj.hide_set(obj not in objects)
+            return {'FINISHED'}
+        if self.action in {'SELECT','EYE'}:
+            if self.index >= len(s.high_sources):
+                return {'CANCELLED'}
+            obj = low if self.index < 0 else s.high_sources[self.index].mesh
+            if obj not in objects:
+                return {'CANCELLED'}
+            if self.action == 'EYE':
+                obj.hide_set(not obj.hide_get())
+                return {'FINISHED'}
+            objects = {obj}
+        for obj in list(layer.objects):
+            if obj in objects:
+                obj.hide_set(False)
+            obj.select_set(obj in objects)
+        layer.objects.active = low if low in objects else next(iter(objects))
+        return {'FINISHED'}
+
+
+def mesh_buttons(row, obj, index):
+    if obj and bpy.context.view_layer.objects.get(obj.name) == obj:
+        for action, icon in [('SELECT', 'RESTRICT_SELECT_OFF'), ('EYE', 'HIDE_ON' if obj.hide_get() else 'HIDE_OFF')]:
+            op = row.operator("blendbake.manage", text="", icon=icon)
+            op.action, op.index = action, index
+
+
 class BB_HighSource(bpy.types.PropertyGroup):
-    mesh: PointerProperty(name="High-poly", type=bpy.types.Object,
+    mesh: PointerProperty(name="High-poly", type=bpy.types.Object, update=sync_slot,
                           poll=lambda self, obj: obj.type == 'MESH')
 
 
@@ -39,9 +157,24 @@ class BB_Group(bpy.types.PropertyGroup):
 
 
 class BB_Settings(bpy.types.PropertyGroup):
+    aa: EnumProperty(name="Anti-Aliasing", items=[
+        ("OFF", "Off", "One center ray per pixel"),
+        ("2", "2x", "Two subpixel samples"),
+        ("4", "4x", "Four rotated samples"),
+        ("8", "8x", "Eight samples for fine detail"),
+        ("ADAPTIVE", "Adaptive", "Resample normal, hit and UV edges with eight rays")], default="OFF")
+    draft_size: EnumProperty(name="Draft", items=[("512","512","Fast draft"),("1024","1K","Detailed draft")], default="512")
+    radius: FloatProperty(name="Brush Radius", default=0.5, min=0.000001, precision=5)
+    strength: FloatProperty(name="Brush Step", default=0.01, min=0.000001, precision=5)
+    solo: CollectionProperty(type=BB_State)
+    solo_layer: StringProperty()
+    previous: PointerProperty(type=bpy.types.Object)
+    bound_low: PointerProperty(type=bpy.types.Object)
     groups: CollectionProperty(type=BB_Group)
     source_collection: PointerProperty(name="Collection", type=bpy.types.Collection)
     high_sources: CollectionProperty(type=BB_HighSource)
+    show_collection: BoolProperty(name="Add from Collection", options={'SKIP_SAVE'})
+    show_fit: BoolProperty(name="Advanced Fit", options={'SKIP_SAVE'})
     show_sources: BoolProperty(default=True)
     use_source_list: BoolProperty(default=False)
     cage_style: EnumProperty(name="Cage Style", items=[
@@ -56,15 +189,16 @@ class BB_Settings(bpy.types.PropertyGroup):
     bake_device: EnumProperty(name="Bake Device", items=[
         ("SCENE", "Scene", "Use the current Cycles device"),
         ("CPU", "CPU", "Bake using the CPU"),
-        ("GPU", "GPU", "Bake using an available Cycles GPU")], default="SCENE")
-    low_target: PointerProperty(name="Low-poly", type=bpy.types.Object,
+        ("GPU", "GPU", "Bake using an available Cycles GPU"),
+        ("FAST", "Fast", "Multithreaded geometric normal projection on Windows x64. Falls back to Scene for unsupported meshes")], default="FAST")
+    low_target: PointerProperty(name="Low-poly", type=bpy.types.Object, update=change_low,
                                 poll=lambda self, obj: obj.type == "MESH",
                                 description="Optional fixed bake target. Select the high-poly sources in the viewport or Outliner")
     flip_x: BoolProperty(name="X")
     flip_y: BoolProperty(name="Y")
     flip_z: BoolProperty(name="Z")
     output_dir: StringProperty(name='PNG Folder', subtype='DIR_PATH', description='Leave empty to pack the map only')
-    extrusion: FloatProperty(name="Cage Extrusion", subtype="DISTANCE", default=0.01, min=0.0, precision=5, update=redraw_views)
+    extrusion: FloatProperty(name="Cage Extrusion", subtype="DISTANCE", default=0.01, min=0.0, precision=5, update=sync_distance)
     fit_minimum: FloatProperty(name="Minimum Fit", subtype='PERCENTAGE', default=1.5, min=0, max=100,
         description="Minimum Auto Fit extrusion as a percentage of the low-poly mesh's largest local dimension")
     preview_cage: BoolProperty(name="Preview Cage", default=False, options={'SKIP_SAVE'},
@@ -131,6 +265,476 @@ def reset_selection(_):
     _cage_cache.clear()
     _projection_cache.clear()
     subscribe_selection()
+
+
+CAGE = "blendbake_adaptive"
+BASE = "blendbake_fit"
+STAMP = "blendbake_topology"
+
+
+def topology(mesh):
+    import hashlib
+    loops = np.empty(len(mesh.loops), dtype=np.int32)
+    counts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", loops)
+    mesh.polygons.foreach_get("loop_total", counts)
+    return hashlib.blake2s(loops.tobytes() + counts.tobytes()).hexdigest()
+
+
+def vertex_frame(mesh):
+    points = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+    normals = np.empty_like(points)
+    mesh.vertices.foreach_get("co", points.ravel())
+    mesh.vertices.foreach_get("normal", normals.ravel())
+    return points, normals
+
+
+def offsets(low, mesh):
+    if CAGE not in low:
+        return None
+    if len(low[CAGE]) != len(mesh.vertices) or low.get(STAMP) != topology(mesh):
+        raise ValueError(f"{low.name}: topology changed. Reset or refit Adaptive Cage")
+    return np.asarray(low[CAGE], dtype=np.float32).copy()
+
+
+def cage_vertices(low, mesh):
+    values = offsets(low, mesh)
+    if values is None:
+        return None
+    points, normals = vertex_frame(mesh)
+    return points + values[:, None] * normals
+
+
+def write_cage(low, values):
+    low[CAGE] = values.astype(np.float32).tolist()
+    _projection_cache.clear()
+    _cage_cache.clear()
+    redraw_views()
+
+
+def smart_fit(mesh, geometry, minimum):
+    points, normals = vertex_frame(mesh)
+    faces = mesh_triangles(mesh, "vertices")
+    if not len(faces) or not geometry or any(not len(t) for _, t in geometry):
+        raise ValueError("Every mesh needs faces")
+    scale = float(np.ptp(points, axis=0).max())
+    margin = max(scale * 0.0001, 1e-7)
+    distances = np.full(len(points), max(scale * minimum / 100, margin), dtype=np.float32)
+    samples = []
+    budget = max(100, 50000 // len(geometry))
+    for vertices, triangles in geometry:
+        samples.append(vertices[::max(1, (len(vertices)+budget-1)//budget)])
+        subset = triangles[::max(1, (len(triangles)+budget-1)//budget)]
+        samples.append(vertices[subset].mean(axis=1))
+        # Sparse high meshes need interior samples too.
+        steps = min(12, int((budget / len(subset)) ** .5))
+        if steps >= 3:
+            weights = np.array([(i,j,steps-i-j) for i in range(steps+1)
+                                for j in range(steps+1-i) if max(i,j,steps-i-j)<steps]) / steps
+            samples.append((weights @ vertices[subset]).reshape(-1,3))
+    samples = [Vector(p) for p in np.concatenate(samples)]
+    # Expand only triangles with outside samples. Keep the best tested pass.
+    best = None
+    for step in range(6):
+        tree, eps = cage_tree(points + distances[:, None] * normals, faces)
+        increments = np.zeros_like(distances)
+        misses = 0
+        for sample in samples:
+            nearest, normal, index, _ = tree.find_nearest(sample)
+            if nearest is None:
+                raise ValueError("Degenerate low mesh")
+            depth = normal.dot(sample - nearest)
+            if depth <= eps:
+                continue
+            misses += 1
+            ids = faces[index]
+            rate = max(0.25, float(np.mean(normals[ids] @ np.asarray(normal))))
+            increments[ids] = np.maximum(increments[ids], (depth + margin) / rate)
+        if best is None or misses < best[0]:
+            best = misses, distances.copy()
+        if not misses:
+            break
+        distances += increments
+    return best[1], best[0], len(samples)
+
+
+def unit(v):
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-20)
+
+
+def corner_vectors(mesh):
+    normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", normals.ravel())
+    return normals
+
+
+def texel_blocks(uv, size):
+    a, b, c = uv * size - .5
+    u, v = b - a, c - a
+    det = u[0] * v[1] - u[1] * v[0]
+    if abs(det) < 1e-10:
+        return
+    x0, y0 = np.maximum(np.ceil(np.minimum.reduce([a,b,c])).astype(int), 0)
+    x1, y1 = np.minimum(np.floor(np.maximum.reduce([a,b,c])).astype(int)+1, size)
+    if x1 <= x0:
+        return
+    rows = max(1, 65536 // (x1-x0))
+    for start in range(y0, y1, rows):
+        y, x = np.ogrid[start:min(start+rows,y1), x0:x1]
+        s = ((x-a[0])*v[1] - (y-a[1])*v[0])/det
+        t = ((y-a[1])*u[0] - (x-a[0])*u[1])/det
+        iy, ix = np.nonzero((s>=-1e-7) & (t>=-1e-7) & (s+t<=1.0000001))
+        if len(ix):
+            yield (iy+start, ix+x0), np.column_stack((1-s[iy,ix]-t[iy,ix], s[iy,ix], t[iy,ix]))
+
+
+def pad_islands(pixels, mask, amount):
+    # Propagate only the island border. Do not cover missed rays inside UVs.
+    inner = mask.copy()
+    inner[1:] &= mask[:-1]
+    inner[:-1] &= mask[1:]
+    inner[:,1:] &= mask[:,:-1]
+    inner[:,:-1] &= mask[:,1:]
+    y, x = np.nonzero(mask & ~inner)
+    for _ in range(amount):
+        if not len(y):
+            break
+        yy, xx = [], []
+        for dy, dx in ((1,0),(-1,0),(0,1),(0,-1)):
+            i = np.clip(y+dy,0,len(mask)-1)
+            j = np.clip(x+dx,0,len(mask)-1)
+            valid = ~mask[i,j]
+            i, j = i[valid], j[valid]
+            pixels[i,j] = pixels[y[valid],x[valid]]
+            mask[i,j] = True
+            yy.append(i)
+            xx.append(j)
+        y, x = np.concatenate(yy), np.concatenate(xx)
+
+
+def uv_charts(mesh, uv, loops):
+    # Label triangles joined by a complete edge in both mesh and UV space.
+    vertex = np.empty(len(mesh.loops), np.int32)
+    mesh.loops.foreach_get("vertex_index", vertex)
+    keys = np.column_stack((vertex, uv.view(np.int32)))
+    ids = np.unique(keys, axis=0, return_inverse=True)[1].reshape(-1)[loops]
+    edges = np.stack((ids, np.roll(ids,-1,axis=1)), axis=2).reshape(-1,2)
+    edges.sort(axis=1)
+    order = np.lexsort((edges[:,1], edges[:,0]))
+    same = (edges[order[1:]] == edges[order[:-1]]).all(axis=1)
+    left, right = order[1:][same]//3, order[:-1][same]//3
+    labels = np.arange(len(loops), dtype=np.int32)
+    while len(left):
+        a, b = labels[left], labels[right]
+        different = a != b
+        if not different.any():
+            break
+        np.minimum.at(labels, np.maximum(a,b), np.minimum(a,b))
+        while True:
+            shorter = labels[labels]
+            if np.array_equal(shorter, labels):
+                break
+            labels = shorter
+        left, right = left[different], right[different]
+    return labels
+
+
+def fast_project(mesh, uv, points, cage, fallback, tangent, bitangent, normal,
+                 loops, xyz, faces, high, image, flips, extrusion, samples=1):
+    import ctypes as ct
+    import sys
+    if sys.platform != "win32" or ct.sizeof(ct.c_void_p) != 8:
+        return False
+    import _ctypes
+    size = image.size[0]
+    if not (0 < size <= 8192 and size == image.size[1] and len(loops) and len(faces)):
+        return False
+    if cage is None:
+        p, direction, _ = cage_components(mesh)
+        origins = p
+    else:
+        ids = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", ids)
+        p, origins, direction = points[ids], cage[ids], fallback[ids]
+        extrusion = -1
+    corners = np.ascontiguousarray(np.column_stack((uv,p,origins,direction,tangent,bitangent,normal)), np.float32)
+    xyz = np.ascontiguousarray(xyz, np.float32)
+    high = np.ascontiguousarray(high, np.float32)
+    loops = np.ascontiguousarray(loops, np.int32)
+    faces = np.ascontiguousarray(faces, np.int32)
+    if (corners.shape != (len(mesh.loops),20) or high.shape != (len(faces),3,3)
+            or xyz.shape != (len(xyz),3) or faces.shape[1:] != (3,) or loops.shape[1:] != (3,)
+            or loops.min()<0 or loops.max()>=len(corners) or faces.min()<0 or faces.max()>=len(xyz)
+            or not all(np.isfinite(a).all() for a in (corners,xyz,high,extrusion))):
+        raise ValueError("Invalid projection mesh")
+    epsilon = max(1e-8, float(np.ptp(xyz,axis=0).max())*1e-6)
+    factor = np.where(flips,-.5,.5).astype(np.float32)
+    pixels = np.empty((size,size,4),dtype=np.float32)
+    pixels[:] = (.5,.5,0 if flips[2] else 1,1)
+    covered = np.zeros((size,size),dtype=np.uint8)
+    charts = uv_charts(mesh, uv, loops) if samples != 1 else None
+    try:
+        backend = ct.CDLL(str(Path(bpy.app.binary_path).parent / "blender.shared" / "embree4.dll"))
+        try:
+            lib = ct.CDLL(str(Path(__file__).with_name("bbfast.dll")))
+            try:
+                lib.project_aa.argtypes = [ct.c_void_p]*9 + [ct.c_int]*4 + [ct.c_float]*2 + [ct.c_int, ct.c_void_p]
+                arrays = (corners,loops,xyz,faces,high,pixels,covered,factor)
+                ok = lib.project_aa(backend._handle, *(a.ctypes.data for a in arrays),
+                                 size,len(loops),len(xyz),len(faces),extrusion,epsilon,samples,
+                                 charts.ctypes.data if charts is not None else None)
+            finally:
+                _ctypes.FreeLibrary(lib._handle)
+        finally:
+            _ctypes.FreeLibrary(backend._handle)
+    except (OSError, AttributeError) as error:
+        print("BlendBake acceleration unavailable", error)
+        return False
+    if not ok:
+        return False
+    if not covered.any():
+        raise ValueError("No UV pixels inside the 0-1 tile")
+    if not covered.all():
+        pad_islands(pixels,covered.astype(bool),size//128)
+    image.pixels.foreach_set(pixels.ravel())
+    image.update()
+    return True
+
+
+def adaptive_bake(context, low, sources, image, uv_name, flips, extrusion=0, samples=1):
+    # Cast directly from interpolated cage positions, preserving the low tangent frame.
+    graph = context.evaluated_depsgraph_get()
+    target = low.evaluated_get(graph)
+    mesh = target.data
+    cage = cage_vertices(low, mesh)
+    points, fallback = vertex_frame(mesh)
+    verts = mesh_triangles(mesh, "vertices")
+    loops = mesh_triangles(mesh, "loops")
+    uv = np.empty((len(mesh.loops),2), dtype=np.float32)
+    layer = mesh.uv_layers.get(uv_name)
+    if not layer:
+        raise ValueError("Missing evaluated UV layer")
+    layer.data.foreach_get("uv", uv.ravel())
+    mesh.calc_tangents(uvmap=uv_name)
+    tangent = np.empty((len(mesh.loops),3), dtype=np.float32)
+    sign = np.empty(len(mesh.loops), dtype=np.float32)
+    mesh.loops.foreach_get("tangent", tangent.ravel())
+    mesh.loops.foreach_get("bitangent_sign", sign)
+    normal = corner_vectors(mesh)
+    bitangent = np.cross(normal,tangent)*sign[:,None]
+    inverse = target.matrix_world.inverted()
+    positions, triangles, normals = [], [], []
+    offset = 0
+    for src in sources:
+        obj = src.evaluated_get(graph)
+        transform = inverse @ obj.matrix_world
+        xyz = mesh_points(obj.data, transform)
+        positions.append(xyz)
+        triangles.append(mesh_triangles(obj.data, "vertices")+offset)
+        offset += len(xyz)
+        n = unit(corner_vectors(obj.data) @ np.asarray(transform.to_3x3().inverted()))
+        normals.append(n[mesh_triangles(obj.data, "loops")].astype(np.float32))
+    xyz, faces, high = map(np.concatenate, (positions,triangles,normals))
+    if fast_project(mesh, uv, points, cage, fallback, tangent, bitangent, normal,
+                    loops, xyz, faces, high, image, flips, extrusion, samples):
+        return True
+    if samples != 1:
+        raise ValueError('AA requires the Windows x64 Fast library. Set AA to Off to use fallback baking')
+    if cage is None:
+        return False
+    tree, epsilon = cage_tree(xyz, faces)
+    cast = tree.ray_cast
+    size = image.size[0]
+    pixels = np.empty((size,size,4),dtype=np.float32)
+    pixels[:] = (.5,.5,0 if flips[2] else 1,1)
+    covered = np.zeros((size,size),dtype=bool)
+    factor = np.where(flips,-.5,.5)
+    for vi, li in zip(verts, loops):
+        for indices, weights in texel_blocks(uv[li],size):
+            covered[indices] = True
+            origin = weights @ cage[vi]
+            direction = weights @ points[vi] - origin
+            zero = np.linalg.norm(direction,axis=1)<1e-12
+            if zero.any():
+                direction[zero] = -weights[zero] @ fallback[vi]
+            direction = unit(direction)
+            origin -= direction*epsilon
+            def ray_hits():
+                for o,d in zip(origin.tolist(), direction.tolist()):
+                    _,_,index,distance = cast(o,d)
+                    yield (-1,0.) if index is None else (index,distance)
+            hits = np.fromiter(ray_hits(), dtype=[("id","i4"),("distance","f4")], count=len(origin))
+            ok = hits["id"] >= 0
+            if not ok.any():
+                continue
+            ids = hits["id"][ok]
+            loc = origin[ok] + direction[ok]*hits["distance"][ok,None]
+            a,b,c = xyz[faces[ids]].transpose(1,0,2)
+            u,v,w = b-a,c-a,loc-a
+            cross = np.cross(u,v)
+            def dot(x,y):
+                return np.einsum("ij,ij->i",x,y)
+            coeff = cross / np.maximum(dot(cross,cross)[:,None],1e-32)
+            s,t = dot(np.cross(w,v),coeff),dot(np.cross(u,w),coeff)
+            n = unit(np.einsum("ij,ijk->ik",np.column_stack((1-s-t,s,t)),high[ids]))
+            basis = np.stack([weights[ok] @ axis[li] for axis in (tangent,bitangent,normal)],axis=2)
+            try:
+                local = np.linalg.solve(basis,n[:,:,None])[:,:,0]
+            except np.linalg.LinAlgError:
+                local = np.einsum("ijk,ik->ij", np.linalg.pinv(basis), n)
+            pixels[indices[0][ok],indices[1][ok],:3] = .5 + unit(local)*factor
+    if not covered.any():
+        raise ValueError("No UV pixels inside the 0-1 tile")
+    pad_islands(pixels,covered,size//128)
+    image.pixels.foreach_set(pixels.ravel())
+    image.update()
+
+
+def smooth_values(mesh, values):
+    edges = np.empty((len(mesh.edges), 2), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edges.ravel())
+    indices = edges.ravel()
+    sums = np.bincount(indices, weights=values[edges[:, ::-1].ravel()], minlength=len(values))
+    return (sums + values) / (np.bincount(indices, minlength=len(values)) + 1)
+
+
+def brush_dab(mesh, points, values, baseline, hit, radius, strength, mode):
+    weights = np.maximum(0, 1 - np.linalg.norm(points - np.asarray(hit), axis=1) / radius)
+    if mode == 'RESET':
+        return np.where(weights > 0, baseline, values)
+    if mode == 'SMOOTH':
+        return values + weights * (smooth_values(mesh, values) - values)
+    return np.maximum(0, values + weights * strength * (-1 if mode == 'PULL' else 1))
+
+
+class BB_OT_adaptive(bpy.types.Operator):
+    bl_idname = "blendbake.adaptive"
+    bl_label = "Adaptive Cage"
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=[('FIT', "Smart Auto Fit", "Fit a separate distance at each low vertex"),
+        ('CREATE', "Create", "Start at Cage Extrusion"), ('RESET', "Reset", "Discard adaptive offsets and use uniform extrusion"),
+        ('SMOOTH', "Smooth", "Average adjacent vertex offsets"), ('RESTORE', "Restore", "Restore the last fit")])
+
+    def execute(self, context):
+        low, sources = targets(context)
+        s = context.scene.blendbake
+        if not low or not low.is_editable:
+            return {'CANCELLED'}
+        if self.action == 'RESET':
+            for key in (CAGE, BASE, STAMP):
+                if key in low:
+                    del low[key]
+            _projection_cache.clear()
+            _cage_cache.clear()
+            redraw_views()
+            return {'FINISHED'}
+        hidden = [o for o in [low, *sources] if o.hide_get()]
+        try:
+            for o in hidden:
+                o.hide_set(False)
+            graph = context.evaluated_depsgraph_get()
+            target = low.evaluated_get(graph)
+            mesh = target.data
+            if not mesh.polygons or abs(target.matrix_world.determinant()) == 0:
+                raise ValueError("Low needs faces and nonzero scale")
+            if self.action == 'FIT':
+                if s.high_sources:
+                    checked_pair(context, s)
+                inverse = target.matrix_world.inverted()
+                geometry = [(mesh_points(o.data, inverse @ o.matrix_world), mesh_triangles(o.data, "vertices"))
+                            for o in (src.evaluated_get(graph) for src in sources)]
+                values, outside, count = smart_fit(mesh, geometry, s.fit_minimum)
+                self.report({'WARNING'} if outside else {'INFO'}, f"{outside} of {count} samples outside cage")
+                s.highlight_outside = True
+            elif self.action == 'CREATE':
+                values = np.full(len(mesh.vertices), s.extrusion)
+            else:
+                values = offsets(low, mesh)
+                if values is None:
+                    return {'CANCELLED'}
+                values = smooth_values(mesh, values) if self.action == 'SMOOTH' else np.asarray(low[BASE])
+            stamp = topology(mesh)
+            if self.action in {'CREATE', 'FIT'}:
+                low[STAMP] = stamp
+                low[BASE] = values.tolist()
+            write_cage(low, values)
+            s.preview_cage = True
+            return {'FINISHED'}
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            for o in hidden:
+                o.hide_set(True)
+
+
+class BB_OT_brush(bpy.types.Operator):
+    bl_idname = "blendbake.cage_brush"
+    bl_label = "Cage Brush"
+    bl_options = {'UNDO', 'BLOCKING'}
+
+    def invoke(self, context, event):
+        low, _ = targets(context)
+        if not low or not low.visible_get() or not low.is_editable or CAGE not in low:
+            self.report({'WARNING'}, "Show the low mesh and create an adaptive cage first")
+            return {'CANCELLED'}
+        region = next(r for r in context.area.regions if r.type == 'WINDOW')
+        self.region = region
+        self.low = low
+        mesh = low.evaluated_get(context.evaluated_depsgraph_get()).data
+        try:
+            self.original = offsets(low, mesh)
+            self.inverse = low.matrix_world.inverted()
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        self.points, _ = vertex_frame(mesh)
+        self.tree, _ = cage_tree(self.points, mesh_triangles(mesh, "vertices"))
+        self.painting = False
+        self.old_preview = context.scene.blendbake.preview_cage
+        context.scene.blendbake.preview_cage = True
+        context.area.header_text_set("LMB push | Ctrl pull | Shift smooth | Alt reset | Enter apply | Esc cancel")
+        context.window.cursor_modal_set('PAINT_BRUSH')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def finish(self, context, cancel):
+        context.window.cursor_modal_restore()
+        if context.area:
+            context.area.header_text_set(None)
+        if cancel:
+            write_cage(self.low, self.original)
+            context.scene.blendbake.preview_cage = self.old_preview
+        return {'CANCELLED'} if cancel else {'FINISHED'}
+
+    def cancel(self, context):
+        self.finish(context, True)
+
+    def modal(self, context, event):
+        from bpy_extras import view3d_utils as view
+        if event.type in {'ESC', 'RIGHTMOUSE'}:
+            return self.finish(context, True)
+        if event.type in {'RET', 'NUMPAD_ENTER'}:
+            return self.finish(context, False)
+        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+            return {'PASS_THROUGH'}
+        if event.type == 'LEFTMOUSE':
+            self.painting = event.value == 'PRESS'
+        if self.painting and event.type in {'LEFTMOUSE', 'MOUSEMOVE'}:
+            region = self.region
+            rv = context.space_data.region_3d
+            xy = event.mouse_x - region.x, event.mouse_y - region.y
+            origin = self.inverse @ view.region_2d_to_origin_3d(region, rv, xy)
+            direction = self.inverse.to_3x3() @ view.region_2d_to_vector_3d(region, rv, xy)
+            hit = self.tree.ray_cast(origin, direction)[0]
+            if hit is not None:
+                s = context.scene.blendbake
+                mode = 'RESET' if event.alt else 'SMOOTH' if event.shift else 'PULL' if event.ctrl else 'PUSH'
+                mesh = self.low.evaluated_get(context.evaluated_depsgraph_get()).data
+                values = brush_dab(mesh, self.points, np.asarray(self.low[CAGE]), np.asarray(self.low[BASE]),
+                                   hit, s.radius, s.strength, mode)
+                write_cage(self.low, values)
+        return {'RUNNING_MODAL'}
 
 
 def cage_components(mesh):
@@ -300,7 +904,7 @@ def invalidate_cage(scene, depsgraph):
         _projection_cache.clear()
 
 
-def projection_samples(mesh, matrix):
+def projection_samples(mesh, matrix, cage=None):
     positions, normals, _ = cage_components(mesh)
     triangles = mesh_triangles(mesh, "loops")
     # Sample more densely on low-poly meshes. Dense meshes already have small triangles.
@@ -322,6 +926,10 @@ def projection_samples(mesh, matrix):
     # target-local space, so transform it back there after the normal transform.
     inverse = np.asarray(matrix.inverted_safe().to_3x3())
     local_rays = -(directions @ inverse @ inverse.T)
+    if cage is not None:
+        vertices = mesh_triangles(mesh, "vertices")
+        directions = (centers @ cage[vertices]).reshape(-1, 3) - points
+        local_rays = -directions
     return points, directions, local_rays, positions[triangles], weights
 
 
@@ -372,10 +980,12 @@ def draw_projection(graph, target, sources, extrusion):
            tuple(tuple(row) for row in target.matrix_world),
            tuple((obj.original.session_uid, tuple(tuple(row) for row in matrix))
                  for obj, matrix in zip(sources, transforms)))
+    if CAGE in target.original:
+        extrusion = 1.0
     if _projection_cache.get("key") != key:
         _projection_cache.clear()
         _projection_cache.update(key=key,
-                                 samples=projection_samples(target.data, target.matrix_world),
+                                 samples=projection_samples(target.data, target.matrix_world, cage_vertices(target.original, target.data)),
                                  tree=projection_tree((obj.data, matrix) for obj, matrix in zip(sources, transforms)),
                                  shader=gpu.shader.from_builtin('UNIFORM_COLOR'))
     shader = _projection_cache["shader"]
@@ -428,6 +1038,8 @@ def draw_overlays():
     mesh = evaluated.data
     if not mesh.polygons:
         return
+    if CAGE in low and (len(low[CAGE]) != len(mesh.vertices) or low.get(STAMP) != topology(mesh)):
+        return
     if settings.preview_cage:
         draw_cage(context, settings, low, sources, graph, evaluated)
     if settings.preview_bake_errors and sources and low.visible_get(view_layer=context.view_layer,
@@ -447,6 +1059,10 @@ def draw_cage(context, settings, low, sources, graph, evaluated):
     key = (graph.as_pointer(), low.session_uid, settings.extrusion, surface, source_key)
     if key not in _cage_cache:
         positions, edges = cage_lines(mesh, settings.extrusion)
+        if CAGE in low:
+            indices = np.empty(len(mesh.loops), dtype=np.int32)
+            mesh.loops.foreach_get("vertex_index", indices)
+            positions = cage_vertices(low, mesh)[indices]
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         if surface or visible:
             triangles = mesh_triangles(mesh, "loops")
@@ -566,10 +1182,88 @@ def preview_mode(modifier):
     return modifier.node_group.get("preview_mode", "RGB") if modifier else None
 
 
+def apply_shading(style, modifier):
+    if preview_mode(modifier) != 'SHADED':
+        return
+    nodes = preview_shader(modifier).node_tree.nodes
+    shader = next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    normal = next((n for n in nodes if n.get(TAG) == "normal"), None)
+    if shader and normal:
+        shader.inputs["Base Color"].default_value = (*style.tint, 1.0)
+        shader.inputs["Metallic"].default_value = style.metallic
+        shader.inputs["Roughness"].default_value = style.roughness
+        normal.inputs["Strength"].default_value = style.strength if style.enabled else 0.0
+
+
+def refresh_shading(style, context):
+    apply_shading(style, normal_preview(style.id_data))
+
+
+class BB_Shading(bpy.types.PropertyGroup):
+    enabled: BoolProperty(name="Use Normal Map", default=True, update=refresh_shading,
+                          description="Compare the same preview material with and without baked normals")
+    strength: FloatProperty(name="Normal Strength", min=0, max=5, soft_max=2, default=1, update=refresh_shading)
+    roughness: FloatProperty(name="Roughness", min=0, max=1, default=.36, update=refresh_shading)
+    metallic: FloatProperty(name="Metallic", min=0, max=1, default=0, update=refresh_shading)
+    tint: FloatVectorProperty(name="Color", subtype='COLOR', size=3, min=0, max=1,
+                              default=(.42, .42, .42), update=refresh_shading)
+
+
+class BB_OT_finish(bpy.types.Operator):
+    bl_idname = "blendbake.preview_finish"
+    bl_label = "Set Preview Material"
+    bl_options = {'UNDO'}
+    finish: EnumProperty(items=[
+        ('CLAY', "Clay", "Warm matte clay for broad changes in the surface"),
+        ('GLOSS', "Gloss", "Glossy plastic for fine details and seams"),
+        ('METAL', "Metal", "Reflective metal for checking highlights"),
+        ('RESET', "Reset", "Restore the default shader and normal strength")])
+
+    def execute(self, context):
+        low, _ = targets(context)
+        if not low or not low.is_editable or preview_mode(normal_preview(low)) != 'SHADED':
+            return {'CANCELLED'}
+        style = low.blendbake_shading
+        if self.finish == 'RESET':
+            for key in ("tint", "roughness", "metallic", "enabled", "strength"):
+                style.property_unset(key)
+            refresh_shading(style, context)
+        else:
+            style.tint, style.roughness, style.metallic = {
+                'CLAY': ((.55, .35, .23), .72, 0),
+                'GLOSS': ((.11, .19, .28), .18, 0),
+                'METAL': ((.65, .68, .72), .24, 1),
+            }[self.finish]
+        return {'FINISHED'}
+
+
+def draw_shading(layout, low, context):
+    style = low.blendbake_shading
+    box = layout.box()
+    row = box.row(align=True)
+    for key, label in (('CLAY','Clay'), ('GLOSS','Gloss'), ('METAL','Metal')):
+        row.operator("blendbake.preview_finish", text=label).finish = key
+    row.operator("blendbake.preview_finish", text="", icon='LOOP_BACK').finish = 'RESET'
+    box.prop(style, "enabled", toggle=True, icon='NORMALS_FACE')
+    row = box.row()
+    row.enabled = style.enabled
+    row.prop(style, "strength", slider=True)
+    row = box.row(align=True)
+    row.prop(style, "tint", text="")
+    row.prop(style, "metallic", slider=True)
+    box.prop(style, "roughness", slider=True)
+    light = context.space_data.shading
+    if light.type == 'MATERIAL' and not light.use_scene_world:
+        box.label(text="Viewport Lighting", icon='LIGHT')
+        box.prop(light, "studiolight_rotate_z", text="Rotation", slider=True)
+        box.prop(light, "studiolight_intensity", text="Intensity", slider=True)
+
+
 def update_normal_preview(modifier, image, uv, flips):
     material = preview_shader(modifier)
     if preview_mode(modifier) == 'SHADED':
         attach_normal(material, image, uv, flips)
+        apply_shading(modifier.id_data.blendbake_shading, modifier)
     else:
         nodes = material.node_tree.nodes
         nodes["Image Texture"].image = image
@@ -591,8 +1285,6 @@ def add_normal_preview(obj, image, uv, flips, mode):
         output.location = (300, 0)
         if mode == 'SHADED':
             shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
-            shader.inputs["Base Color"].default_value = (0.42, 0.42, 0.42, 1.0)
-            shader.inputs["Roughness"].default_value = 0.36
         else:
             coords = tree.nodes.new('ShaderNodeUVMap')
             texture = tree.nodes.new('ShaderNodeTexImage')
@@ -619,6 +1311,7 @@ def add_normal_preview(obj, image, uv, flips, mode):
         modifier.show_in_editmode = False
         modifier.node_group = group
         update_normal_preview(modifier, image, uv, flips)
+        return modifier
     except Exception:
         if modifier:
             obj.modifiers.remove(modifier)
@@ -630,11 +1323,15 @@ def add_normal_preview(obj, image, uv, flips, mode):
 def remove_normal_preview(obj, modifier):
     group = modifier.node_group
     material = preview_shader(modifier)
+    owned = [group.get(k) for k in ("bb_image","bb_draft")] if temporary_preview(modifier) else []
     obj.modifiers.remove(modifier)
     if not group.users:
         bpy.data.node_groups.remove(group)
     if material and not material.users:
         bpy.data.materials.remove(material)
+    for image in owned:
+        if image and not image.users:
+            bpy.data.images.remove(image)
 
 
 def export_png(image, folder, object_name):
@@ -716,13 +1413,13 @@ def validate_meshes(low, sources):
             raise ValueError(f"{mat.name}: a top-level BSDF with a Normal input is required")
 
 
-def bake(context, low, sources, settings, extrusion):
+def bake(context, low, sources, settings, extrusion, draft=False):
     previous_active = context.view_layer.objects.active
     uv = low.data.uv_layers.active
     scene = context.scene
     old_engine = scene.render.engine
     saved_bake = {}
-    size = int(settings.size)
+    size = int(settings.draft_size if draft else settings.size)
     flips = (settings.flip_x, settings.flip_y, settings.flip_z)
     image = bpy.data.images.new(low.name + "_Normal", width=size, height=size, alpha=False, is_data=True)
     originals = [slot.material for slot in low.material_slots]
@@ -732,6 +1429,7 @@ def bake(context, low, sources, settings, extrusion):
     old_images = {n.image for m in originals if m and m.node_tree for n in m.node_tree.nodes if n.get(TAG) == "image" and n.type == "TEX_IMAGE" and n.image}
     old_mesh = low.data
     copied_mesh = None
+    keep_draft = False
     committed = False
     slots_touched = False
     preview = normal_preview(low)
@@ -741,7 +1439,7 @@ def bake(context, low, sources, settings, extrusion):
             preview.show_viewport = False
         shared = {slot.material for obj in bpy.data.objects if obj != low
                   for slot in obj.material_slots if slot.material in originals}
-        for original in dict.fromkeys(originals or [None]):
+        for original in (() if draft else dict.fromkeys(originals or [None])):
             mat = original
             if original is None:
                 mat = bpy.data.materials.new(low.name + " Material")
@@ -772,19 +1470,33 @@ def bake(context, low, sources, settings, extrusion):
         props = scene.render.bake
         overrides = dict(use_selected_to_active=True, use_cage=False, cage_extrusion=extrusion,
                          max_ray_distance=0.0, normal_space="TANGENT", target="IMAGE_TEXTURES",
-                         use_clear=True, margin=16 if size == 2048 else 32)
+                         use_clear=True, margin=size//128)
         for channel, axis, flip in zip("rgb", "XYZ", flips):
             overrides["normal_" + channel] = ("NEG_" if flip else "POS_") + axis
         for key, value in overrides.items():
             saved_bake[key] = getattr(props, key)
             setattr(props, key, value)
         meshes = [low, *sources]
-        with context.temp_override(object=low, active_object=low, selected_objects=meshes,
-                                   selected_editable_objects=meshes):
-            with bake_device(context, settings.bake_device):
+        adaptive = CAGE in low
+        fast = settings.bake_device == 'FAST'
+        scale = low.matrix_world.to_scale()
+        projected = False
+        if adaptive or (fast and all(abs(abs(k)-1)<1e-5 for k in scale)):
+            samples = {"OFF":1, "ADAPTIVE":0, "2":2, "4":4, "8":8}[settings.aa]
+            projected = adaptive_bake(context, low, sources, image, uv.name, flips, extrusion, samples)
+        elif fast and settings.aa != "OFF":
+            raise ValueError("Apply scale to the low mesh for Fast AA or turn AA off")
+        if not adaptive and not projected:
+            with context.temp_override(object=low, active_object=low, selected_objects=meshes,
+                                       selected_editable_objects=meshes), bake_device(context, "SCENE" if fast else settings.bake_device):
                 result = bpy.ops.object.bake(type="NORMAL", uv_layer=uv.name, save_mode="INTERNAL")
-        if "FINISHED" not in result:
-            raise RuntimeError("Cycles did not finish the bake")
+            if "FINISHED" not in result:
+                raise RuntimeError("Cycles did not finish the bake")
+        if draft:
+            image.name = low.name + "_Draft"
+            image.pack()
+            keep_draft = True
+            return image, None
         destination = None
         if settings.output_dir:
             destination = export_png(image, settings.output_dir, low.name)
@@ -812,11 +1524,14 @@ def bake(context, low, sources, settings, extrusion):
                 bpy.data.meshes.remove(copied_mesh)
             for mat in created:
                 bpy.data.materials.remove(mat)
-            bpy.data.images.remove(image)
+            if not keep_draft:
+                bpy.data.images.remove(image)
         bpy.data.materials.remove(target_mat)
         if preview_visible:
             preview.show_viewport = True
-    if preview:
+    if temporary_preview(preview):
+        remove_normal_preview(low,preview)
+    elif preview:
         update_normal_preview(preview, image, uv.name, flips)
     for previous in old_images:
         if not previous.users:
@@ -837,6 +1552,8 @@ class BB_OT_set_low(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.blendbake
+        if settings.low_target != context.active_object:
+            settings.bound_low = None
         settings.low_target = context.active_object
         settings.use_source_list = True
         for index in reversed(range(len(settings.high_sources))):
@@ -881,11 +1598,15 @@ def append_high_meshes(operator, context, collection=False):
 
     settings.low_target = low
     settings.use_source_list = True
+    bound = settings.bound_low
+    settings.bound_low = None
     empty = [i for i in reversed(range(len(settings.high_sources))) if not settings.high_sources[i].mesh]
     for obj in new:
         slot = settings.high_sources[empty.pop()] if empty else settings.high_sources.add()
         slot.mesh = obj
     settings.show_sources = len(settings.high_sources) <= 10
+    settings.bound_low = bound
+    sync_group(settings)
     total = len(existing - {None}) + len(new)
     operator.report({'INFO'}, f"{low.name}: added {len(new)} to High List ({total} total)")
     redraw_views()
@@ -942,6 +1663,7 @@ class BB_OT_source_slot(bpy.types.Operator):
             return append_high_meshes(self, context, self.collection)
         else:
             return {'CANCELLED'}
+        sync_group(settings)
         redraw_views()
         return {'FINISHED'}
 
@@ -1033,7 +1755,7 @@ class BB_OT_normal_preview(bpy.types.Operator):
             self.report({'WARNING'}, "Select an editable low-poly mesh")
             return {'CANCELLED'}
         modifier = normal_preview(low)
-        if preview_mode(modifier) == self.mode:
+        if not temporary_preview(modifier) and preview_mode(modifier) == self.mode:
             remove_normal_preview(low, modifier)
         else:
             image, uv, flips = baked_normal(low)
@@ -1119,7 +1841,11 @@ class BB_OT_group(bpy.types.Operator):
                     low, sources, _ = checked_pair(context, settings)
                 if not low or not sources:
                     raise ValueError("Choose a low and at least one high mesh")
+                settings.bound_low = None
                 save_group(settings, low, sources)
+                copy_pair(settings, low, sources, settings.extrusion)
+                settings.bound_low = low
+                settings.use_source_list = True
                 self.report({'INFO'}, f"Saved {low.name} with {len(sources)} highs")
                 return {'FINISHED'}
             if self.action == 'MATCH':
@@ -1133,11 +1859,21 @@ class BB_OT_group(bpy.types.Operator):
             elif not 0 <= self.index < len(settings.groups):
                 raise ValueError("Group no longer exists")
             elif self.action == 'REMOVE':
+                if settings.groups[self.index].low_target == settings.bound_low:
+                    settings.bound_low = None
                 settings.groups.remove(self.index)
                 return {'FINISHED'}
             else:
                 group = settings.groups[self.index]
-            copy_pair(settings, *checked_pair(context, group))
+            if group.low_target and not group.high_sources:
+                pair = group.low_target, [], group.extrusion
+            else:
+                pair = checked_pair(context, group)
+            if settings.solo:
+                restore_solo(context.scene)
+            settings.bound_low = None
+            copy_pair(settings, *pair)
+            settings.bound_low = settings.low_target
             settings.show_sources = len(settings.high_sources) <= 10
             settings.use_source_list = True
             redraw_views()
@@ -1161,8 +1897,10 @@ def bake_jobs(context, settings, batch):
     for low, sources, _ in jobs:
         try:
             validate_meshes(low, sources)
+            if CAGE in low:
+                offsets(low, low.evaluated_get(context.evaluated_depsgraph_get()).data)
         except ValueError as error:
-            raise ValueError(f"{low.name}: {error}") from error
+            raise ValueError(str(error) if str(error).startswith(low.name + ":") else f"{low.name}: {error}") from error
         for obj in (low, *sources):
             if obj.hide_viewport or (not obj.hide_get() and not obj.visible_get()):
                 raise ValueError(f"Enable viewport visibility for {obj.name} and its collection")
@@ -1171,6 +1909,171 @@ def bake_jobs(context, settings, batch):
             raise ValueError(f"Duplicate PNG name for {low.name}. Rename one low mesh")
         filenames.add(filename)
     return jobs
+
+
+def inspect_map(context, low, sources, extrusion, image, uv_name, flips):
+    # Sample the baked texture and independently reproject the current geometry.
+    graph = context.evaluated_depsgraph_get()
+    target = low.evaluated_get(graph)
+    mesh = target.data
+    layer = mesh.uv_layers.get(uv_name)
+    if not layer:
+        raise ValueError("The UV map used for this bake is missing")
+    width, height = image.size
+    if min(width, height) < 1 or image.channels != 4:
+        raise ValueError("Load the baked normal image first")
+    size = min(512, width, height)
+    raw = np.empty((height,width,4),dtype=np.float32)
+    image.pixels.foreach_get(raw.ravel())
+    xs = ((np.arange(size)+.5)*width/size).astype(int)
+    ys = ((np.arange(size)+.5)*height/size).astype(int)
+    decoded = (2*raw[ys[:,None],xs,:3]-1)*np.where(flips,-1,1)
+    del raw
+    length = np.linalg.norm(decoded,axis=2)
+    invalid = (~np.isfinite(length)) | (np.abs(length-1)>.1) | (decoded[:,:,2]<-.01)
+    uv = np.empty((len(mesh.loops),2),dtype=np.float32)
+    layer.data.foreach_get("uv",uv.ravel())
+    inverse = target.matrix_world.inverted()
+    tree = projection_tree((src.data, inverse @ src.matrix_world)
+                           for src in (o.evaluated_get(graph) for o in sources))
+    if tree is None:
+        raise ValueError("High meshes have no evaluated faces")
+    points, normals, _ = cage_components(mesh)
+    cage = cage_vertices(low,mesh)
+    verts = mesh_triangles(mesh,"vertices")
+    loops = mesh_triangles(mesh,"loops")
+    transform = np.asarray(inverse.to_3x3())
+    codes = np.zeros((size,size),dtype=np.uint8)
+    cast = tree.ray_cast
+    def classify(origin, ray):
+        _, normal, index, _ = cast(origin,ray)
+        if index is None:
+            return 2
+        return 3 if normal.dot(ray)>0 else 1
+    for vi,li in zip(verts,loops):
+        for indices,weights in texel_blocks(uv[li],size):
+            base = weights @ points[li]
+            direction = unit(weights @ normals[li])
+            if cage is None:
+                origins = base + direction*extrusion
+                rays = -direction @ transform @ transform.T
+            else:
+                origins = weights @ cage[vi]
+                rays = base-origins
+                flat = np.linalg.norm(rays,axis=1)<1e-12
+                rays[flat] = -direction[flat]
+            flags = np.fromiter((classify(o,r) for o,r in zip(origins.tolist(),rays.tolist())),
+                                dtype=np.uint8,count=len(base))
+            codes[indices] = np.maximum(codes[indices],flags)
+    codes[(codes==1) & invalid] = 4
+    counts = np.bincount(codes.ravel(),minlength=5)
+    if not counts[1:].sum():
+        raise ValueError("No samples inside the 0-1 UV tile")
+    palette = np.array([(0,0,0,1),(.08,.13,.14,1),(1,.005,.005,1),(1,.3,.005,1),(.8,0,1,1)],dtype=np.float32)
+    pixels = palette[codes]
+    pad_islands(pixels,codes!=0,4)
+    mask = bpy.data.images.new("BlendBake Check",width=size,height=size,alpha=False,is_data=True)
+    try:
+        mask.pixels.foreach_set(pixels.ravel())
+        mask.update()
+        mask.pack()
+    except Exception:
+        bpy.data.images.remove(mask)
+        raise
+    return mask, counts[1:].tolist()
+
+
+def temporary_preview(modifier):
+    return modifier and modifier.node_group.get("bb_temporary", False)
+
+
+class BB_OT_review(bpy.types.Operator):
+    bl_idname = "blendbake.review"
+    bl_label = "Review Bake"
+    bl_options = {'UNDO', 'INTERNAL'}
+    action: EnumProperty(items=[
+        ('DRAFT', "Quick Bake", "Bake a temporary shaded normal without exporting or changing the final material"),
+        ('CHECK', "Check Bake", "Sample the baked texture and check rays against the current high meshes"),
+        ('BACK', "Back to Draft", "Redisplay the checked draft without rebaking"),
+        ('CLOSE', "Close", "Remove the temporary preview")])
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        settings = context.scene.blendbake
+        low, _ = targets(context)
+        previous = normal_preview(low) if low else None
+        if self.action == 'CLOSE':
+            if not temporary_preview(previous):
+                return {'CANCELLED'}
+            remove_normal_preview(low,previous)
+            redraw_views()
+            return {'FINISHED'}
+        if self.action == 'BACK':
+            if not temporary_preview(previous) or not previous.node_group.get("bb_draft"):
+                return {'CANCELLED'}
+            old = previous.node_group
+            image = old["bb_draft"]
+            new = add_normal_preview(low,image,old["bb_uv"],tuple(old["bb_flips"]),'SHADED')
+            group = new.node_group
+            group["bb_temporary"] = True
+            group["bb_image"] = image
+            group["bb_uv"] = old["bb_uv"]
+            group["bb_flips"] = list(old["bb_flips"])
+            remove_normal_preview(low,previous)
+            redraw_views()
+            return {'FINISHED'}
+        image = None
+        hidden = []
+        try:
+            low, sources, extrusion = bake_jobs(context,settings,False)[0]
+            hidden = [o for o in (low,*sources) if o.hide_get()]
+            for obj in hidden:
+                obj.hide_set(False)
+            if self.action == 'DRAFT':
+                image, _ = bake(context,low,sources,settings,extrusion,draft=True)
+                uv = low.data.uv_layers.active.name
+                flips = (settings.flip_x,settings.flip_y,settings.flip_z)
+                mode = 'SHADED'
+            else:
+                if temporary_preview(previous) and preview_mode(previous)=='SHADED':
+                    group = previous.node_group
+                    source,uv,flips = group["bb_image"],group["bb_uv"],tuple(group["bb_flips"])
+                else:
+                    source,uv,flips = baked_normal(low)
+                if not source:
+                    raise ValueError("Quick Bake or bake a final map first")
+                image, counts = inspect_map(context,low,sources,extrusion,source,uv,flips)
+                mode = 'RGB'
+            modifier = add_normal_preview(low,image,uv,flips,mode)
+            group = modifier.node_group
+            group["bb_temporary"] = True
+            group["bb_image"] = image
+            group["bb_uv"] = uv
+            group["bb_flips"] = list(map(int,flips))
+            if self.action == 'CHECK':
+                if temporary_preview(previous) and preview_mode(previous)=='SHADED':
+                    group["bb_draft"] = source
+                group["bb_counts"] = counts
+                self.report({'INFO'}, f"{counts[1]} misses, {counts[2]} back faces, {counts[3]} suspect normals")
+            if previous:
+                remove_normal_preview(low,previous)
+            if context.area and context.area.type=='VIEW_3D':
+                shading = context.space_data.shading
+                if shading.type in {'SOLID','WIREFRAME'}:
+                    shading.type = 'MATERIAL'
+            redraw_views()
+            return {'FINISHED'}
+        except Exception as error:
+            if image and not image.users:
+                bpy.data.images.remove(image)
+            self.report({'WARNING'},str(error))
+            return {'CANCELLED'}
+        finally:
+            for obj in hidden:
+                obj.hide_set(True)
 
 
 class BB_OT_bake(bpy.types.Operator):
@@ -1219,24 +2122,66 @@ class BB_PT_panel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         settings = context.scene.blendbake
-        layout.prop(settings, "low_target")
-        layout.operator("blendbake.set_low", icon='EYEDROPPER')
         low, sources = targets(context)
+        adaptive = bool(low and CAGE in low)
+        ready = bool(low and sources)
+        compact = context.region.width < 350 * context.preferences.system.ui_scale
+        review = normal_preview(low) if low else None
+
+        def section(key, label, icon, closed=False):
+            header, body = layout.panel("BB_PT_" + key, default_closed=closed)
+            header.label(text=label, icon=icon)
+            return body
+
+        body = section("meshes", "Meshes", 'OUTLINER_OB_MESH')
+        if body:
+            self.draw_meshes(body, context, settings, low, sources, compact)
+        if settings.solo:
+            layout.operator("blendbake.manage", text="Exit Solo", depress=True).action = 'SOLO'
+
+        body = section("cage", "Adaptive Cage" if adaptive else "Cage", 'MOD_WIREFRAME')
+        if body:
+            self.draw_cage(body, settings, low, adaptive, ready)
+
+        body = section("bake", "Bake", 'RENDER_STILL')
+        if body:
+            self.draw_bake(body, settings, adaptive, ready, compact)
+
+        body = section("preview", "Normal Preview", 'MATERIAL')
+        if body:
+            self.draw_preview(body, context, low, sources, review)
+
+        count = len(settings.groups)
+        body = section("groups", f"Bake Groups ({count})", 'OUTLINER_COLLECTION', True)
+        if body:
+            self.draw_groups(body, settings)
+
+    @staticmethod
+    def draw_meshes(layout, context, settings, low, sources, compact):
+        row = layout.row(align=True)
+        row.scale_y = 1.15
+        row.operator("blendbake.set_low", text="Set Low", icon='EYEDROPPER')
+        row.operator("blendbake.add_selected_high", text="Add High" if compact else "Add Selected High", icon='ADD')
+        row = layout.row(align=True)
+        row.prop(settings, "low_target", text="Low")
+        mesh_buttons(row, settings.low_target, -1)
         if settings.high_sources:
             row = layout.row(align=True)
-            row.prop(settings, "show_sources", text=f"High List ({len(settings.high_sources)})",
+            row.prop(settings, "show_sources", text=f"High ({len(settings.high_sources)})",
                      icon='TRIA_DOWN' if settings.show_sources else 'TRIA_RIGHT', emboss=False)
             row.operator("blendbake.source_slot", text="Clear Highs").clear = True
             if settings.show_sources:
                 for index, item in enumerate(settings.high_sources):
                     row = layout.row(align=True)
-                    row.prop(item, "mesh")
+                    row.prop(item, "mesh", text="")
+                    mesh_buttons(row, item.mesh, index)
                     row.operator("blendbake.source_slot", text="", icon='X').index = index
         row = layout.row(align=True)
-        row.operator("blendbake.add_selected_high", icon='ADD')
         row.operator("blendbake.source_slot", text="Slot", icon='ADD').manual = True
-        layout.prop(settings, "source_collection")
-        layout.operator("blendbake.source_slot", text="Add Collection", icon='OUTLINER_COLLECTION').collection = True
+        row.prop(settings, "show_collection", text="Collection", toggle=True, icon='OUTLINER_COLLECTION')
+        if settings.show_collection:
+            layout.prop(settings, "source_collection", text="")
+            layout.operator("blendbake.source_slot", text="Add Collection", icon='ADD').collection = True
         row = layout.row(align=True)
         for role, objects in (('LOW', [low] if low else []), ('HIGH', sources)):
             cell = row.row(align=True)
@@ -1244,24 +2189,31 @@ class BB_PT_panel(bpy.types.Panel):
             hidden = bool(objects) and all(obj.hide_get() for obj in objects)
             label = ("Show " if hidden else "Hide ") + role.title()
             cell.operator("blendbake.visibility", text=label, icon='HIDE_ON' if hidden else 'HIDE_OFF').role = role
-        if low and sources:
-            layout.label(text=f"Low: {low.name}")
-            layout.label(text=f"High: {sources[0].name}" if len(sources) == 1 else f"High: {len(sources)} meshes")
-        else:
-            if context.mode != "OBJECT":
-                layout.label(text="Switch to Object Mode")
-            elif settings.low_target and settings.use_source_list:
-                layout.label(text="Select meshes, then Add Selected High")
-            elif settings.high_sources:
-                layout.label(text="Set Low-poly and High-poly meshes")
-            elif settings.low_target:
-                layout.label(text="Select a high-poly mesh")
-            else:
-                layout.label(text="Select low, then Shift-select high")
-                layout.label(text="Or set Low-poly above")
-        settings = context.scene.blendbake
-        box = layout.box()
-        box.label(text="Bake Groups")
+        if context.mode != 'OBJECT':
+            layout.label(text="Switch to Object Mode", icon='INFO')
+        elif not low and (settings.low_target or settings.high_sources):
+            layout.label(text="Set Low in this view layer", icon='ERROR')
+        elif not low:
+            layout.label(text="Select a mesh and click Set Low", icon='INFO')
+        elif not low.data.uv_layers.active:
+            layout.label(text="Low has no UV map", icon='ERROR')
+        elif settings.high_sources and len(sources) != len(settings.high_sources):
+            layout.label(text="Missing or duplicate highs", icon='ERROR')
+        elif not sources:
+            tip = "Select meshes and add highs" if settings.use_source_list else "Shift-select high meshes"
+            layout.label(text=tip, icon='INFO')
+        elif not settings.high_sources:
+            layout.label(text=f"Low: {low.name}  /  High: {len(sources)}", icon='RESTRICT_SELECT_OFF')
+
+    @staticmethod
+    def draw_groups(box, settings):
+        row = box.row(align=True)
+        if not settings.solo:
+            row.operator("blendbake.manage", text="Solo Group").action = 'SOLO'
+        row.operator("blendbake.manage", text="Select All").action = 'ALL'
+        box.operator("blendbake.manage", text="New Group", icon='ADD').action = 'NEW'
+        if settings.bound_low and settings.bound_low == settings.low_target:
+            box.label(text="Auto-update: " + settings.bound_low.name)
         box.operator("blendbake.group", text="Match Selected by Name").action = 'MATCH'
         box.operator("blendbake.group", text="Save / Update Group").action = 'SAVE'
         for index, group in enumerate(settings.groups):
@@ -1271,40 +2223,100 @@ class BB_PT_panel(bpy.types.Panel):
             load.action, load.index = 'LOAD', index
             remove = row.operator("blendbake.group", text="", icon='X')
             remove.action, remove.index = 'REMOVE', index
-        layout.prop(settings, "size", expand=True)
-        layout.prop(settings, "bake_device")
-        row = layout.row(align=True)
-        row.label(text="Flip")
-        for key in ("flip_x", "flip_y", "flip_z"):
-            row.prop(settings, key, toggle=True)
-        layout.prop(settings, "extrusion")
-        layout.prop(settings, "fit_minimum")
-        fit_row = layout.row()
-        fit_row.enabled = bool(low and sources)
-        fit_row.operator("blendbake.auto_fit_cage")
-        layout.prop(settings, "preview_bake_errors", toggle=True, icon="ERROR")
-        if settings.preview_bake_errors and low and sources:
-            layout.label(text="Red: No high-poly hit")
-            layout.label(text="Orange: Back-face hit")
-        layout.prop(settings, "preview_cage", toggle=True, icon="MOD_WIREFRAME")
+        if settings.groups:
+            box.operator("blendbake.bake", text="Bake All Groups", icon='RENDER_STILL').batch = True
+
+    @staticmethod
+    def draw_cage(layout, settings, low, adaptive, ready):
+        box = layout.column(align=True)
+        if not adaptive:
+            row = box.split(factor=0.63, align=True)
+            row.prop(settings, "extrusion", text="Extrusion")
+            row.operator("blendbake.auto_fit_cage", text="Auto Fit")
+        row = box.row(align=True)
+        row.prop(settings, "preview_cage", text="Show Cage", toggle=True, icon='MOD_WIREFRAME')
+        row.prop(settings, "preview_bake_errors", text="Bake Errors", toggle=True, icon='ERROR')
+        if settings.preview_bake_errors and ready:
+            box.label(text="Red: Miss / Orange: Back face")
         if settings.preview_cage:
             layout.prop(settings, "highlight_outside")
             layout.prop(settings, "cage_style", expand=True)
             if settings.cage_style == 'SURFACE':
                 layout.prop(settings, "transparency", slider=True)
-        layout.prop(settings, "output_dir")
+        if not adaptive:
+            layout.prop(settings, "show_fit", text="Advanced Fit", emboss=False,
+                        icon='TRIA_DOWN' if settings.show_fit else 'TRIA_RIGHT')
+            if not settings.show_fit:
+                return
+        box = layout.column(align=True)
+        if not adaptive:
+            box.operator("blendbake.adaptive", text="Create Adaptive Cage").action = 'CREATE'
+        box.prop(settings, "fit_minimum")
+        box.operator("blendbake.adaptive", text="Smart Auto Fit", icon='MOD_SHRINKWRAP').action = 'FIT'
+        if adaptive:
+            box.label(text=f"Adaptive Cage · {len(low[CAGE])} vertices")
+            box.label(text="Auto CPU")
+            box.prop(settings, "radius")
+            box.prop(settings, "strength")
+            box.operator("blendbake.cage_brush", icon='BRUSH_DATA')
+            row = box.row(align=True)
+            row.operator("blendbake.adaptive", text="Smooth").action = 'SMOOTH'
+            row.operator("blendbake.adaptive", text="Restore Fit").action = 'RESTORE'
+            box.operator("blendbake.adaptive", text="Return to Uniform Cage").action = 'RESET'
+
+    @staticmethod
+    def draw_bake(layout, settings, adaptive, ready, compact):
+        col = layout.column(align=True)
+        col.row(align=True).prop(settings, "size", expand=True)
+        device = col.row()
+        device.enabled = not adaptive or bool(settings.groups)
+        device.prop(settings, "bake_device", text="Engine")
+        if settings.bake_device == 'FAST' or adaptive:
+            col.prop(settings, "aa", text="AA" if compact else "Anti-Aliasing")
+        row = col.row(align=True)
+        row.label(text="Flip")
+        for key in ("flip_x", "flip_y", "flip_z"):
+            row.prop(settings, key, toggle=True)
+        layout.prop(settings, "output_dir", text="PNG" if compact else "PNG Folder")
+        row = layout.row(align=True)
+        row.enabled = ready
+        row.prop(settings, "draft_size", expand=True)
+        row.operator("blendbake.review", text="Quick Bake").action = 'DRAFT'
         row = layout.row()
-        row.enabled = bool(low and sources)
-        row.operator("blendbake.bake")
-        if settings.groups:
-            layout.operator("blendbake.bake", text=f"Bake All Groups ({len(settings.groups)})").batch = True
-        layout.label(text="Normal Preview")
-        preview_row = layout.row(align=True)
+        row.enabled = ready
+        row.scale_y = 1.45
+        row.operator("blendbake.bake", text="Bake Normal Map", icon='RENDER_STILL')
+
+    @staticmethod
+    def draw_preview(layout, context, low, sources, review):
+        box = layout.column(align=True)
+        preview_row = box.row(align=True)
         preview_row.enabled = bool(low and low.is_editable)
-        current = preview_mode(normal_preview(low)) if low else None
+        current = preview_mode(review) if not temporary_preview(review) else None
         for mode, label, icon in (('SHADED', 'Shaded', 'MATERIAL'), ('RGB', 'RGB Map', 'TEXTURE')):
             preview_row.operator("blendbake.normal_preview", text=label, icon=icon,
                                  depress=current == mode).mode = mode
+        row = box.row(align=True)
+        row.enabled = bool(low and sources)
+        checking = temporary_preview(review) and preview_mode(review)=='RGB'
+        if not checking:
+            row.operator("blendbake.review",text="Check Bake").action = 'CHECK'
+        if temporary_preview(review):
+            if checking:
+                counts = review.node_group["bb_counts"]
+                if review.node_group.get("bb_draft"):
+                    box.operator("blendbake.review",text="Back to Draft").action = 'BACK'
+                box.label(text=f"UV samples: {sum(counts):,}")
+                box.label(text=f"Red / Miss: {counts[1]:,}")
+                box.label(text=f"Orange / Back face: {counts[2]:,}")
+                box.label(text=f"Purple / Normal: {counts[3]:,}")
+            else:
+                box.label(text="Draft preview / no PNG")
+            if any(o.visible_get() for o in sources):
+                box.operator("blendbake.visibility",text="Hide High",icon='HIDE_ON').role = 'HIGH'
+            box.operator("blendbake.review",text="Close Review",icon='X').action = 'CLOSE'
+        if preview_mode(review) == 'SHADED':
+            draw_shading(layout, low, context)
 
 
 def refresh(prefs, context):
@@ -1339,14 +2351,15 @@ class BB_Preferences(bpy.types.AddonPreferences):
         self.layout.operator("preferences.blendbake_uninstall", text="Uninstall")
 
 
-classes = (BB_HighSource, BB_Group, BB_Settings, BB_OT_set_low, BB_OT_add_selected_high, BB_OT_source_slot, BB_OT_visibility,
-           BB_OT_auto_fit_cage, BB_OT_normal_preview, BB_OT_group, BB_OT_bake, BB_OT_uninstall, BB_Preferences)
+classes = (BB_Shading, BB_OT_finish, BB_State, BB_OT_adaptive, BB_OT_brush, BB_OT_manage, BB_HighSource, BB_Group, BB_Settings, BB_OT_set_low, BB_OT_add_selected_high, BB_OT_source_slot, BB_OT_visibility,
+           BB_OT_auto_fit_cage, BB_OT_normal_preview, BB_OT_group, BB_OT_review, BB_OT_bake, BB_OT_uninstall, BB_Preferences)
 
 
 def register():
     global _draw_handle
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Object.blendbake_shading = PointerProperty(type=BB_Shading)
     bpy.types.Scene.blendbake = PointerProperty(type=BB_Settings)
     addon = bpy.context.preferences.addons.get(__package__)
     refresh(addon.preferences if addon else None, bpy.context)
@@ -1377,6 +2390,10 @@ def unregister():
     _first_mesh.clear()
     if BB_PT_panel.is_registered:
         bpy.utils.unregister_class(BB_PT_panel)
+    for scene in bpy.data.scenes:
+        if scene.blendbake.solo:
+            restore_solo(scene)
+    del bpy.types.Object.blendbake_shading
     del bpy.types.Scene.blendbake
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

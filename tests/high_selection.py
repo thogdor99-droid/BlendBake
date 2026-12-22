@@ -49,3 +49,5 @@ select(low);assert add()=={'CANCELLED'}
 check(a,b,c)
 assert bpy.ops.preferences.blendbake_uninstall()=={'FINISHED'}
 print('PASS')
+
+

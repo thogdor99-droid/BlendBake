@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blendbake"
-version = "1.9.2"
+version = "2.5.0"
 name = "BlendBake"
 tagline = "Bake high-poly tangent normals and apply them to a low-poly mesh"
 maintainer = "Baoz"
@@ -10,3 +10,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Export normal maps to the selected folder"
+
