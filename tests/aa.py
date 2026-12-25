@@ -112,6 +112,6 @@ assert op.review(action='CLOSE')=={'FINISHED'}
 assert op.group(action='SAVE')=={'FINISHED'}
 assert op.bake(batch=True)=={'FINISHED'}
 assert len(list((root/'png').glob('*.png')))==1
-assert bpy.ops.preferences.blendbake_uninstall()=={'FINISHED'}
+assert m.uninstall_extension()=={'FINISHED'}
 (root/'aa.json').write_text(json.dumps(dict(status='PASS',errors=errors,times=times,ridge=ridge,edge_pixels=int(edge.sum())),indent=2))
 print('PASS AA')

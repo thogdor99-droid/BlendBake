@@ -47,7 +47,7 @@ with ctx.temp_override(selected_objects=[]):
 check(a,b,c)
 select(low);assert add()=={'CANCELLED'}
 check(a,b,c)
-assert bpy.ops.preferences.blendbake_uninstall()=={'FINISHED'}
+assert m.uninstall_extension()=={'FINISHED'}
 print('PASS')
 
 

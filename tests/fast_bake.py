@@ -66,5 +66,5 @@ sample()
 assert not hits[-1]
 m.__file__ = original
 print("PASS curved adaptive projection, missing DLL both modes")
-assert bpy.ops.preferences.blendbake_uninstall() == {'FINISHED'}
+assert m.uninstall_extension() == {'FINISHED'}
 

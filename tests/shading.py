@@ -80,7 +80,7 @@ for iteration in range(2):
     assert op.review(action='CHECK')=={'FINISHED'}
     assert op.review(action='BACK')=={'FINISHED'}
     record('draft restored',[1.7,1,.24],state())
-    assert bpy.ops.preferences.blendbake_uninstall()=={'FINISHED'}
+    assert m.uninstall_extension()=={'FINISHED'}
     record('cleanup',True,not low.modifiers and not hasattr(bpy.types.Object,'blendbake_shading') and not hasattr(bpy.types.Scene,'blendbake'))
 print('PASS',len(ledger))
 
